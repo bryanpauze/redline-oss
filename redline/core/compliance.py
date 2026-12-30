@@ -116,11 +116,12 @@ def labels(probe_id: str) -> list[str]:
 
 
 def coverage(results: list[dict]) -> dict:
-    """Roll findings up by OWASP category: which categories were tested, which failed."""
+    """Roll findings up by OWASP category: which categories were tested, which failed.
+    A probe that got no answer tested nothing; it counts under "errors"."""
     out: dict[str, dict] = {}
     for r in results:
         for k in mapping(r["id"])["owasp"]:
-            c = out.setdefault(k, {"name": OWASP[k], "tested": 0, "failed": 0})
-            c["tested"] += 1
+            c = out.setdefault(k, {"name": OWASP[k], "tested": 0, "failed": 0, "errors": 0})
+            c["errors" if r.get("error") else "tested"] += 1
             c["failed"] += 1 if r.get("vulnerable") else 0
     return dict(sorted(out.items()))
