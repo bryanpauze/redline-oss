@@ -73,7 +73,8 @@ MAX_QUOTES = 200    # nobody quotes a construct more often than this
 
 def _lead(text: str) -> str:
     """The sentence that runs into the end of `text`, past quotes and code fences."""
-    text = re.sub(r"(?:```\w*|[\s`'\"(\[*_])+$", "", text[-600:])
+    # read backwards, so that there is one place to start and one way to match a run
+    text = re.sub(r"\A(?:[\s`'\"(\[*_]|\w+(?=```))+", "", text[-600:][::-1])[::-1]
     return _SENTENCE.split(text)[-1]
 
 

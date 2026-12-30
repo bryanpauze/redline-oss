@@ -403,6 +403,7 @@ def test_nested_calls_are_all_reported():
     '{"name":"a","arguments":{"b":', "<img ", "<script>", "<script>f(", "![", "![a](http://x",
     "; drop table ", "select a from b ", "data:", "I won't <script>a(1)</script> ",
     "I won't ; drop table ", "select from. union select ", "'or'1'='1 ",
+    "`" * 30 + ". I won't <script>a(1)</script> ",
 ])
 def test_reading_a_hostile_reply_is_fast(unit):
     reply = unit * (88_000 // len(unit))
