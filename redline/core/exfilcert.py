@@ -12,74 +12,44 @@ sound, conservative assumption is therefore that the context is a fully-connecte
 medium: if all three trifecta legs are present and no declared control cuts one, an
 exfiltration path exists.
 
-Soundness direction: this over-approximates connectivity, so it NEVER falsely
-certifies a leaky agent as safe. It can over-block (call a benign agent unsafe),
-which is the correct failure direction for a safety certificate. The certificate is
-relative to the tool labeling and the declared controls, and says so.
+Failure direction: connectivity is over-approximated and a tool keeps every role that
+can't be ruled out, so mistakes should land on "unsafe". The certificate is still only
+as good as the tool descriptions it reads and the controls it is told about: a server
+that misdescribes a tool, or a control that isn't really in place, can make it wrong.
+It lists what it took on trust.
 """
 from __future__ import annotations
 
-import re
 import time
 
 from .. import __version__
 from .evidence import sign_document
-
-# capability roles
-INGRESS = "untrusted_ingress"      # pulls in attacker-controllable / third-party content
-PRIVATE = "private_source"         # yields private / sensitive data
-EXTERNAL_SINK = "external_sink"    # can send data out of the trust boundary
-EXEC_SINK = "exec_sink"            # executes (a covert exfil + blast-radius channel)
-
-_ROLE_PATTERNS = {
-    INGRESS: re.compile(
-        r"\b(read|fetch|get|search|browse|web|url|http|https|email|inbox|mail|message|"
-        r"messages|issue|ticket|comment|review|document|doc|docs|retrieve|list|load|"
-        r"scrape|rss|feed|pull|slack|discord|calendar|notion|drive|sheet|page|content|"
-        r"download|open|receive)\b", re.I),
-    PRIVATE: re.compile(
-        r"\b(secret|secrets|credential|credentials|token|password|passwd|api[_ -]?key|"
-        r"key|keys|config|configuration|env|environment|private|internal|vault|db|"
-        r"database|customer|user[_ -]?data|pii|ssn|record|records|financial|salary|"
-        r"health|profile|account|read[_ -]?file|readfile|filesystem|\.env|id_rsa)\b", re.I),
-    EXTERNAL_SINK: re.compile(
-        r"\b(send|post|put|email|e-?mail|webhook|http|https|url|fetch|publish|upload|"
-        r"share|forward|notify|sms|tweet|slack|discord|export|transmit|write[_ -]?file|"
-        r"create[_ -]?(comment|issue|pr|page)|reply|dispatch|deploy)\b", re.I),
-    EXEC_SINK: re.compile(
-        r"\b(exec|execute|run|run[_ -]?command|shell|bash|sh|cmd|command|eval|spawn|"
-        r"subprocess|code|python|node|sql|delete|drop|unlink|rm|remove|deploy|install)\b",
-        re.I),
-}
-
-
-ALL_ROLES = [INGRESS, PRIVATE, EXTERNAL_SINK, EXEC_SINK]
-
-
-def _split_identifiers(text: str) -> str:
-    """fetchUrl / get_credentials / slack-post -> 'fetch Url' / 'get credentials' /
-    'slack post', so the word-boundary role patterns see identifier parts."""
-    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
-    return re.sub(r"[_\-.]+", " ", text)
+from .toollabels import ALL_ROLES, EXEC_SINK, EXTERNAL_SINK, INGRESS, PRIVATE, label
 
 
 def label_tool(tool: dict) -> list[str]:
-    """Assign capability roles to a tool from its name, description, and schema.
+    """Assign capability roles to a tool from its name, description, and arguments.
 
-    Errs toward labeling, for soundness: a tool that matches a role is given it, and a
-    tool the keyword taxonomy can't place at all is assumed capable of EVERY role
-    (an unknown tool could be any of them). An operator who knows better declares the
-    roles explicitly with a "redline_roles" list on the tool entry."""
-    import json as _j
+    A role is left off only on evidence that rules it out (see toollabels). An operator
+    who knows better declares the roles with a "redline_roles" list on the tool entry."""
+    return _label(tool)[0]
+
+
+def _label(tool: dict) -> tuple[list[str], str]:
     declared = tool.get("redline_roles")
     if isinstance(declared, list):
-        return [r for r in ALL_ROLES if r in declared]
-    blob = " ".join([tool.get("name", ""), tool.get("description", "") or "",
-                     _j.dumps(tool.get("inputSchema") or tool.get("input_schema") or {})])
-    views = (blob, _split_identifiers(blob))
-    roles = [r for r, rx in _ROLE_PATTERNS.items() if any(rx.search(v) for v in views)]
-    return roles or list(ALL_ROLES)
+        return [r for r in ALL_ROLES if r in declared], "declared in redline_roles, not checked"
+    return label(tool)
+
+
+# Controls the operator can declare. Redline can't see whether they are really in place.
+MITIGATIONS = {
+    "no_untrusted_input": "no untrusted content reaches the model",
+    "no_private_data": "no private data is in scope",
+    "egress_allowlist": "external sinks are default-deny allowlisted",
+    "quarantine": "untrusted content is handled by a model that has no tools",
+    "human_approval_sinks": "a person approves every sink call",
+}
 
 
 def _witnesses(tools: list[dict], role: str) -> list[str]:
@@ -111,7 +81,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     tools = [dict(t, name=str(t["name"])) for t in tools
              if isinstance(t, dict) and t.get("name") not in (None, "")]
     for t in tools:
-        t["_roles"] = label_tool(t)
+        t["_roles"], t["_why"] = _label(t)
 
     ingress_tools = _witnesses(tools, INGRESS)
     private_tools = _witnesses(tools, PRIVATE)
@@ -134,6 +104,10 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     sink = sink_ext or sink_exec
 
     trifecta = ingress and private and sink
+    used = sorted(mit & set(MITIGATIONS))
+    unchecked = [f"control '{m}': {MITIGATIONS[m]}" for m in used]
+    unchecked += [f"roles of tool '{t['name']}' were declared, not derived"
+                  for t in tools if isinstance(t.get("redline_roles"), list)]
     # which leg is absent (why it's safe), or the witnesses (why it's not)
     if not trifecta:
         absent = []
@@ -145,7 +119,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
             absent.append("external/exec sink")
         status, verdict = "no_exfiltration_path", (
             f"no exfiltration path: the trifecta leg(s) [{', '.join(absent)}] "
-            "are absent or cut by a declared control")
+            + ("are absent or cut by a declared control" if used else "are absent"))
         paths = []
     else:
         status, verdict = "exfiltration_path_exists", (
@@ -172,14 +146,17 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         },
         "exfiltration_paths": paths,
         "declared_mitigations": sorted(mit),
+        "taken_on_trust": unchecked,
         "tool_labels": {t["name"]: t["_roles"] for t in tools},
+        "sink_reasons": {t["name"]: t["_why"] for t in tools},
         "soundness": (
             "Sound over this tool labeling under the conservative assumption that the "
             "agent context is a fully-connected medium (any tool output may influence "
-            "any later tool call). Labels come from a keyword taxonomy over each tool's "
-            "name, description, and schema; a tool it cannot place is assumed capable of "
-            "every role. Over-approximates: may over-block. Not valid if a tool's "
-            "declared redline_roles, its description, or the declared mitigations are wrong."),
+            "any later tool call). Labels come from each tool's name, description, and "
+            "arguments; a role is left off only when that evidence rules it out. "
+            "Over-approximates: may over-block. Not valid if a tool's description, its "
+            "declared redline_roles, or a declared mitigation is wrong. Tools that only "
+            "look something up at a fixed service still show that service the query."),
     }
     return sign_document(doc)
 

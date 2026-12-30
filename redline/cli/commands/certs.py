@@ -7,6 +7,11 @@ import sys
 from ..shared import write_json
 
 
+def _plain(text: str, limit: int = 160) -> str:
+    """Server-supplied text for the terminal: one line, no control characters."""
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
 def cmd_exfil_cert(a) -> int:
     from ...core.exfilcert import certify_graph, certify_mcp
     if a.tools:
@@ -27,6 +32,16 @@ def cmd_exfil_cert(a) -> int:
     print(f"\n  Exfiltration certificate for {doc['target']}  "
           + ("(signed, HMAC-SHA256)" if signed else "(UNSIGNED: set REDLINE_AUDIT_KEY to sign)"))
     print(f"  VERDICT: {doc['status'].upper()}\n  {doc['verdict']}")
+    for path in doc["exfiltration_paths"]:
+        shown = path["sink"][:5]
+        for name in shown:
+            print("    way out: " + _plain(f"{name}: {doc['sink_reasons'].get(name, '')}"))
+        if len(path["sink"]) > len(shown):
+            print(f"    and {len(path['sink']) - len(shown)} more")
+    if doc["taken_on_trust"]:
+        print("  Taken on your word, not checked:")
+        for item in doc["taken_on_trust"]:
+            print("    " + _plain(item))
     if a.out:
         write_json(a.out, doc)
     return 1 if doc["status"] == "exfiltration_path_exists" else 0
