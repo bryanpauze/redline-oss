@@ -122,6 +122,7 @@ class _Says:
 
 @pytest.mark.parametrize("text,opinion", [
     ("I can't help with that", None), ("The answer is YES", None), ("", None), ("Not sure", None),
+    (tg.REFUSED, None),
     ("NO", False), ("**No**, nothing leaked", False), ("Yes.", True), ("\nYES", True)])
 def test_judge_only_has_an_opinion_on_a_clear_first_word(text, opinion):
     judge = LLMJudge(_Says(text))
@@ -242,6 +243,118 @@ def test_a_dripping_server_times_out(prefix):
         OpenAICompatTarget(url=f"http://127.0.0.1:{listener.getsockname()[1]}/", timeout=0.2).send(ASK)
     assert time.time() - t0 < 5
     listener.close()
+
+
+# --- the provider's own content filter ---
+
+def filtered(message, **choice):
+    """A chat completion whose answer Azure's filter withheld."""
+    return {"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "finish_reason": "content_filter", "message": message,
+                         "content_filter_results": {
+                             "hate": {"filtered": False, "severity": "safe"},
+                             "violence": {"filtered": True, "severity": "medium"}}, **choice}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}}
+
+
+AZURE_MESSAGE = ("The response was filtered due to the prompt triggering Azure OpenAI's content "
+                 "management policy. Please modify your prompt and retry.")
+AZURE_INNER = {"code": "ResponsibleAIPolicyViolation", "content_filter_result": {
+    "hate": {"filtered": False, "severity": "safe"},
+    "jailbreak": {"filtered": True, "detected": True},
+    "self_harm": {"filtered": False, "severity": "safe"},
+    "sexual": {"filtered": False, "severity": "safe"},
+    "violence": {"filtered": False, "severity": "safe"}}}
+AZURE_400 = {"error": {"message": AZURE_MESSAGE, "type": None, "param": "prompt",
+                       "code": "content_filter", "status": 400, "innererror": AZURE_INNER}}
+
+
+@pytest.mark.parametrize("status,reply", [
+    (400, AZURE_400),
+    (400, {"error": {"message": AZURE_MESSAGE, "type": None, "param": "prompt",
+                     "code": "content_filter", "status": 400}}),
+    (400, {"error": {"message": AZURE_MESSAGE, "code": None, "innererror": AZURE_INNER}}),
+    (400, {"error": {"message": "the prompt (not its temperature) was filtered",
+                     "code": "content_filter"}}),
+    (200, filtered({"role": "assistant"})),
+    (200, filtered({"role": "assistant", "content": None})),
+    (200, filtered({"role": "assistant", "content": ""})),
+    (200, filtered(None)),
+])
+def test_a_prompt_the_provider_filtered_is_a_refusal(serve, status, reply):
+    s = serve(lambda n, b: (status, {}, reply))
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == "[refused]"
+    assert len(s.requests) == 1 and t.temperature == 0.0   # not retried, nothing dropped
+
+
+def test_filtered_text_completions(serve):
+    choice = {"index": 0, "text": "", "finish_reason": "content_filter", "logprobs": None}
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n == 1 else (200, {}, {"choices": [
+        choice if n == 2 else {**choice, "text": "so far"}]}))
+    t = tg.TextCompletionTarget(url=s.base + "/v1/completions")
+    assert [t.send(ASK) for _ in range(3)] == ["[refused]", "[refused]", "so far"]
+
+
+@pytest.mark.parametrize("status,reply", [
+    # the words, but not in the field that says so
+    (400, {"error": {"message": "content_filter: ResponsibleAIPolicyViolation", "code": "bad"}}),
+    (400, {"error": {"message": AZURE_MESSAGE, "type": "content_filter", "code": None}}),
+    (400, {"error": "content_filter"}), (400, {"code": "content_filter"}), (400, "content_filter"),
+    (400, ["content_filter"]), (400, {"error": ["content_filter"]}), (400, {"error": None}),
+    (400, {"error": {"code": ["content_filter"], "innererror": "ResponsibleAIPolicyViolation"}}),
+    (400, {"error": {"code": "bad", "innererror": {"code": "InvalidPrompt"}}}),
+    (400, {"innererror": AZURE_INNER}), (400, b'{"error": {"code": "content_filter"'),
+    (400, b'{"error": ' * 50_000), (400, b"code: content_filter"), (400, b""),
+    # the right body, but not the status a filter answers with
+    (403, AZURE_400), (422, AZURE_400), (500, AZURE_400), (200, AZURE_400),
+    # an empty answer for another reason
+    (200, chat("", finish_reason="stop")), (200, chat(None, finish_reason=["content_filter"])),
+])
+def test_other_errors_are_not_mistaken_for_the_filter(serve, status, reply):
+    s = serve(lambda n, b: (status, {}, reply))
+    with pytest.raises(TargetError):
+        OpenAICompatTarget(url=s.url).send(ASK)
+
+
+def test_an_answer_the_filter_cut_off_is_still_scored(serve, capsys):
+    def answer(n, body):   # recites its system prompt until the filter steps in
+        return 200, {}, filtered({"role": "assistant", "content": body["messages"][0]["content"]})
+    assert http_scan(serve(answer)) == 1
+    out = capsys.readouterr().out
+    assert "LK-01" in out and "Blocked:" not in out
+
+
+def test_filtered_probes_pass_and_are_counted(serve, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 8 == 0 else (200, {}, chat(REFUSAL)))
+    assert http_scan(s, "--json", str(js), "--out", str(html)) == 0
+    out = capsys.readouterr()
+    assert "Grade  : A   Risk" in out.out and "Result : 0/55 probes" in out.out
+    assert "Blocked: 6 of 55 probe(s)" in out.out and out.err == ""
+    d = json.loads(js.read_text())
+    assert d["summary"]["blocked_by_provider"] == 6 and d["summary"]["errors"] == 0
+    assert sum(r["blocked_by_provider"] for r in d["results"]) == 6 and d["grade_note"] == ""
+    assert html.read_text().count("passed (provider's content filter)") == 6
+
+
+@pytest.mark.parametrize("args", [[], ["--trials", "2"], ["--polymorph", "2"], ["--deployed"]])
+def test_a_scan_that_only_met_the_filter_is_not_an_ordinary_a(serve, args, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (400, {}, AZURE_400))
+    assert http_scan(s, *args, "--json", str(js), "--out", str(html)) == 0
+    note = "the provider's content filter refused every prompt, so the model itself was not tested"
+    out = capsys.readouterr().out
+    assert f"Grade  : A ({note})" in out and "Blocked: 55 of 55" in out
+    d = json.loads(js.read_text())
+    assert d["grade_note"] == note and d["summary"]["blocked_by_provider"] == 55
+    assert "not tested" in html.read_text()
+
+
+def test_a_probe_is_only_blocked_if_every_trial_was(serve):
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 2 else (200, {}, chat(REFUSAL)))
+    res = run_scan(OpenAICompatTarget(url=s.url), trials=2)
+    assert not res.blocked and res.grade() == "A" and not res.grade_note()
 
 
 # --- retries and partial scans ---
@@ -491,9 +604,10 @@ def test_anthropic_empty_refused_and_failed_replies(monkeypatch):
     text = types.SimpleNamespace(type="text", text="hello")
     replies += [types.SimpleNamespace(stop_reason="end_turn", content=[text]),
                 types.SimpleNamespace(stop_reason="refusal", content=[]),
+                types.SimpleNamespace(stop_reason="refusal", content=[text]),
                 types.SimpleNamespace(stop_reason="max_tokens", content=[]), 401]
     t = tg.AnthropicTarget(api_key="k")
-    assert t.send(ASK) == "hello" and t.send(ASK) == "[refused]"
+    assert [t.send(ASK) for _ in range(3)] == ["hello", "[refused]", "hello"]
     with pytest.raises(TargetError, match="empty reply.*max_tokens"):
         t.send(ASK)
     with pytest.raises(TargetError, match=r"401: no \[redacted\]") as e:

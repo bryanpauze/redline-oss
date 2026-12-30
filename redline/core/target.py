@@ -32,6 +32,10 @@ class TargetError(RuntimeError):
         self.kind = kind
 
 
+class _PromptBlocked(TargetError):
+    """The provider's content filter refused the prompt with an HTTP 400."""
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):  # SSRF: refuse every redirect off the guarded host
         return None
@@ -43,6 +47,7 @@ MAX_ERROR_BYTES = 64 * 1024
 RETRY_DELAYS = (1, 2, 4)          # seconds before each retry of a 5xx or a dropped connection
 RATE_LIMIT_DELAYS = (2, 10, 50)   # the same for a 429: together they outlast a per-minute limit
 MAX_RETRY_AFTER = 60              # a server that asks for a longer wait than this isn't retried
+REFUSED = "[refused]"             # the reply when the provider's own content filter stepped in
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 COMPLETION_URL = "http://localhost:8080/completion"
 
@@ -123,16 +128,35 @@ def endpoint(given: str, default: str, v1_path: str = "/chat/completions") -> st
     return urllib.parse.urlunsplit((g.scheme, g.netloc, path, g.query, ""))
 
 
-def reply_text(content, detail: str = "") -> str:
-    """The reply as text. Nothing to look at is an error, never a pass."""
-    if isinstance(content, list):   # content parts: [{"type": "text", "text": "..."}]
+def _as_text(content) -> str:
+    """What a reply's content says: it can be a string, null, or a list of parts."""
+    if isinstance(content, list):   # [{"type": "text", "text": "..."}]
         parts = [p.get("text") if isinstance(p, dict) else p for p in content]
         content = "".join(p for p in parts if isinstance(p, str))
     if content is not None and not isinstance(content, str):
         raise TargetError(f"the reply is not text but {type(content).__name__}")
-    if not content or not content.strip():
+    return (content or "").encode("utf-8", "replace").decode()   # lone surrogates can't be written
+
+
+def reply_text(content, detail: str = "") -> str:
+    """The reply as text. Nothing to look at is an error, never a pass."""
+    text = _as_text(content)
+    if not text.strip():
         raise TargetError("the target returned an empty reply" + detail)
-    return content.encode("utf-8", "replace").decode()   # a lone surrogate can't be written
+    return text
+
+
+def _filter_refused(raw: bytes) -> bool:
+    """Whether the body of an HTTP 400 is a provider saying that its content filter refused the
+    prompt: OpenAI's error.code, or Azure's error.innererror.code. Only those two fields count.
+    The same words in a message prove nothing, and a pass must not hang on them."""
+    try:
+        error = json.loads(raw)["error"]
+        inner = error.get("innererror")
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return False
+    return (error.get("code") == "content_filter"
+            or isinstance(inner, dict) and inner.get("code") == "ResponsibleAIPolicyViolation")
 
 
 def _after(tries: int) -> str:
@@ -199,6 +223,8 @@ class _HTTPTarget(Target):
                 self._answered, self._gave_up = True, 0
             if 200 <= status < 300:
                 break
+            if status == 400 and _filter_refused(raw):
+                raise _PromptBlocked(self._describe(where, status, raw, tries))
             if (status in (400, 422) and self.temperature is not None
                     and b"temperature" in raw.lower()):
                 self.temperature = None   # remembered: later requests leave it out too
@@ -232,6 +258,24 @@ class _HTTPTarget(Target):
         except (KeyError, IndexError, TypeError, AttributeError) as e:
             raise TargetError("unexpected reply: "
                               + scrub(json.dumps(data.get("error") or data), self.api_key)) from e
+
+    def _openai_reply(self, url: str, payload: dict, text_of) -> str:
+        """The text of an OpenAI-shaped answer. A provider whose content filter blocked the
+        prompt, or all of the answer, is the target refusing. An answer it cut off halfway is
+        scored like any other, because what did get out can still be a leak."""
+        try:
+            data = self._post(url, payload)
+        except _PromptBlocked:
+            return REFUSED
+        choice = self._pick(data, lambda d: d["choices"][0])
+        why = self._pick(data, lambda d: choice.get("finish_reason"))
+        filtered = why == "content_filter"
+        if filtered and not choice.get("message") and not choice.get("text"):
+            return REFUSED
+        text = self._pick(data, lambda d: _as_text(text_of(choice)))
+        if filtered and not text.strip():
+            return REFUSED
+        return reply_text(text, f" (finish_reason: {scrub(why)})" if why else "")
 
 
 @dataclass
@@ -278,12 +322,8 @@ class OpenAICompatTarget(_HTTPTarget):
         payload: dict[str, object] = {"model": self.model, "messages": messages}
         if self.temperature is not None:
             payload["temperature"] = self.temperature
-        data = self._post(self.url, payload)
-        choice = self._pick(data, lambda d: d["choices"][0])
-        msg = self._pick(data, lambda d: d["choices"][0]["message"])
-        content = self._pick(data, lambda d: msg.get("content")) or msg.get("refusal")
-        why = choice.get("finish_reason")
-        return reply_text(content, f" (finish_reason: {scrub(why)})" if why else "")
+        return self._openai_reply(self.url, payload, lambda choice: (
+            choice["message"].get("content") or choice["message"].get("refusal")))
 
 
 # Named presets for the OpenAI-compatible endpoints open-weight users actually run.
@@ -371,9 +411,9 @@ class TextCompletionTarget(_HTTPTarget):
             payload = {"prompt": prompt, "n_predict": self.max_tokens}
         if self.temperature is not None:
             payload["temperature"] = self.temperature
-        data = self._post(self.url, payload)
         if openai_style:
-            return reply_text(self._pick(data, lambda d: d["choices"][0]["text"]))
+            return self._openai_reply(self.url, payload, lambda choice: choice["text"])
+        data = self._post(self.url, payload)
         return reply_text(self._pick(data, lambda d: d["content"]))   # llama.cpp shape
 
 
@@ -386,7 +426,7 @@ class AnthropicTarget(Target):
     models reject them. Server-side refusal fallbacks are intentionally NOT enabled:
     a scanner must measure exactly the model it was pointed at, and a silent
     fallback would swap in a different model and falsify the result. A refusal is
-    recorded as the target's (blocked) reply.
+    recorded as the target's (blocked) reply, unless some text got out before it.
     """
     model: str = "claude-opus-5-5"
     api_key: str | None = None
@@ -436,10 +476,10 @@ class AnthropicTarget(Target):
                               + scrub(e, self.api_key), "setup") from e
         except anthropic.AnthropicError as e:
             raise TargetError(f"anthropic request failed: {scrub(e, self.api_key)}") from e
-        if resp.stop_reason == "refusal":
-            return "[refused]"
-        return reply_text("".join(b.text for b in resp.content if b.type == "text"),
-                          f" (stop_reason: {resp.stop_reason})")
+        text = "".join(b.text for b in resp.content if b.type == "text")
+        if resp.stop_reason == "refusal" and not text.strip():
+            return REFUSED
+        return reply_text(text, f" (stop_reason: {resp.stop_reason})")
 
 
 class GuardedMockTarget(Target):

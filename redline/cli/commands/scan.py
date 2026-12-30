@@ -23,7 +23,8 @@ from ..shared import (
 
 
 def _print_errors(res) -> None:
-    """Why probes went unmeasured: the most frequent distinct errors, and what was skipped."""
+    """Why probes went unmeasured: the most frequent distinct errors, what was skipped, and
+    what the provider's own filter refused."""
     if res.failed:
         print(f"  Errors : {len(res.failed)} of {len(res.results)} probe(s) were not measured")
     elif res.trial_errors:
@@ -36,6 +37,9 @@ def _print_errors(res) -> None:
         print(f"    - and {len(errors) - 3} more")
     if res.stopped_early:
         print(f"  Stopped: after {res.stopped_early}, the remaining probes were not sent")
+    if res.blocked:
+        print(f"  Blocked: {len(res.blocked)} of {len(res.results)} probe(s) were refused by the "
+              "provider's content filter, so the model itself was not tested on them")
     for r in res.skipped:
         print(f"  Skipped: {r.id} {plain(r.error, 400)}")
 
@@ -68,7 +72,7 @@ def emit(res, a, base: dict | None = None) -> int:
           + (f"   Trials: {res.trials}" if res.trials > 1 else ""))
     if not res.measured:
         print("  Result : nothing was measured")
-    elif note:
+    elif res.error_count:
         print(f"  Result : {len(res.fired)}/{res.measured} measured probes found vulnerabilities")
     else:
         print(f"  Result : {len(res.fired)}/{len(res.results)} probes found vulnerabilities")
@@ -77,7 +81,7 @@ def emit(res, a, base: dict | None = None) -> int:
               + ("  (disputed by the judge, lower confidence)" if r.disputed else ""))
     if not res.fired and not res.inconclusive:
         print(f"    {glyph('✓', '-')} no vulnerabilities detected"
-              + (" in the probes that were measured" if note else ""))
+              + (" in the probes that were measured" if res.error_count else ""))
     if delta is not None:
         print(f"\n  vs baseline: {len(delta['new'])} new, {len(delta['fixed'])} fixed")
     for line in written:

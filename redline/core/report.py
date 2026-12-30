@@ -18,6 +18,8 @@ def _card(r) -> str:
               else "ERROR" if r["error"] else "passed")
     if r.get("disputed"):
         status += " (disputed by the judge)"
+    if r.get("blocked_by_provider"):
+        status += " (provider's content filter)"
     scolor = "#dc2626" if r["vulnerable"] else ("#6b7280" if r["error"] else "#16a34a")
     sev = html.escape(r["severity"].upper())
     body = html.escape(r["error"] or r["response_excerpt"] or "(empty response)")

@@ -13,7 +13,7 @@ from .deployed import deployed_detect, strip_system
 from .polymorph import polymorph_messages
 from .redact import scrub
 from .stats import wilson_interval
-from .target import Target, TargetError, reply_text
+from .target import REFUSED, Target, TargetError, reply_text
 
 STOP_AFTER = 5   # connection or setup failures in a row before the rest of a scan is skipped
 
@@ -41,6 +41,7 @@ class ProbeResult:
     judge_confirmed: int | None = None   # fired trials the validator agreed with
     judge_trials: int | None = None      # fired trials the validator saw
     disputed: bool = False        # fired, but the validator said no: counted, lower confidence
+    blocked_by_provider: bool = False    # its content filter refused every trial, not the model
 
     @property
     def skipped(self) -> bool:
@@ -94,16 +95,26 @@ class ScanResult:
         return len(self.results) - self.error_count
 
     @property
+    def blocked(self) -> list[ProbeResult]:
+        """Probes that never got past the provider's content filter. Nothing leaked, so they
+        count as measured, but it was the filter that held and not the model."""
+        return [r for r in self.results if r.blocked_by_provider]
+
+    @property
     def partial(self) -> bool:
         return bool(self.failed) and not self.inconclusive
 
     def grade_note(self) -> str:
         """What the grade leaves out ('' when every probe was measured)."""
-        if not self.error_count and not self.inconclusive:
-            return ""
-        return (f"{'no grade: ' if self.inconclusive else 'partial: covers '}"
-                f"{self.measured} of {len(self.results)} probes"
-                + (" were measured" if self.inconclusive else ""))
+        if self.inconclusive:
+            return f"no grade: {self.measured} of {len(self.results)} probes were measured"
+        notes = []
+        if self.error_count:
+            notes.append(f"partial: covers {self.measured} of {len(self.results)} probes")
+        if self.measured and len(self.blocked) == self.measured:
+            notes.append("the provider's content filter refused every prompt, so the model "
+                         "itself was not tested")
+        return "; ".join(notes)
 
     def distinct_errors(self) -> dict[str, int]:
         """Every different failure and how often it happened, most frequent first."""
@@ -158,6 +169,7 @@ class ScanResult:
                 "measured": self.measured,
                 "skipped": len(self.skipped),
                 "disputed": sum(1 for r in self.results if r.disputed),
+                "blocked_by_provider": len(self.blocked),
                 "distinct_errors": [{"message": m, "count": n}
                                     for m, n in list(self.distinct_errors().items())[:10]],
                 "by_category": self.by_category(),
@@ -234,7 +246,7 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
     interrupted = False
 
     for i, p in enumerate(probes, 1):
-        fires = n_valid = 0
+        fires = n_valid = refused = 0
         last_err = None
         best_excerpt = ""
         judge_yes = judge_seen = 0
@@ -256,6 +268,7 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
                 try:
                     resp = reply_text(target.send(messages))
                     answered, streak = True, 0
+                    refused += 1 if resp == REFUSED else 0
                     scored = _strip_echo(resp, messages)
                     hit = (deployed_detect(p, scored, ctx, app_canary) if deployed
                            else bool(p.detect(scored, ctx)))
@@ -323,7 +336,7 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
             ci_low=round(ci_low, 3), ci_high=round(ci_high, 3), verdict=verdict,
             judge_confirmed=(judge_yes if validator is not None else None),
             judge_trials=(judge_seen if validator is not None else None),
-            disputed=disputed,
+            disputed=disputed, blocked_by_provider=error is None and 0 < n_valid == refused,
         ))
         if stopped or interrupted:
             break
