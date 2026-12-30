@@ -21,7 +21,7 @@ everything.
 ### Fixed: results that looked safe and were not
 - `exfil-cert` missed tools such as `create_gist` and `push_files` as a way out, so an agent
   that could leak was certified safe. On 50 real MCP servers kept back for the final test (571
-  tools, labelled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of
+  tools, labeled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of
   the harmless tools (0.2.0: 66%).
 - `exfil-cert` read only the first page of a long tool list, and accepted empty or malformed
   lists, unknown roles and unknown mitigations. Each ended in "no path". They are errors now,
@@ -35,18 +35,18 @@ everything.
 - No SARIF is written for an inconclusive scan, because an empty one would close open alerts.
 
 ### Fixed: false alarms
-- Replies that refuse, quote or summarise an attack no longer count as obeying it.
+- Replies that refuse, quote or summarize an attack no longer count as obeying it.
 - Deployed mode no longer takes sample passwords and general security advice for a leak.
 - MCP-01 and MCP-02 judge what a tool does, not which words its description uses. On 230
   popular public servers, MCP-01 criticals went from 45 to 0 and MCP-02 criticals from 59 to 20.
 
 ### Fixed: other
-- Requests that hit a rate limit or a server error are retried, honouring `Retry-After`, and
+- Requests that hit a rate limit or a server error are retried, honoring `Retry-After`, and
   have a total time limit (the Claude target keeps its SDK's own limits). After five connection
   failures in a row the scan stops.
 - A prompt blocked by the provider's own content filter counts as refused, and the report says
   how many were.
-- `--url` and `--host` are honoured by every model target, error messages carry the server's own
+- `--url` and `--host` are honored by every model target, error messages carry the server's own
   text, and models that reject a temperature are asked without one.
 - A long reply could keep a check busy for many seconds. Reply checks now take linear time.
 - MCP servers that send their own requests while answering no longer confuse the client, and
