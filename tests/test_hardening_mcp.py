@@ -6,8 +6,10 @@ import io
 import json
 import os
 import shlex
+import socket
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -82,7 +84,8 @@ def test_bad_server_info_and_tools_are_sanitized(hostile):
         assert c.result_text(c.call_tool("ok_tool", {})) == ""
     with _client(hostile, "tools_not_list") as c:
         c.initialize()
-        assert c.list_tools() == []
+        with pytest.raises(MCPError, match="no list of tools"):
+            c.list_tools()
 
 
 def test_scan_mcp_survives_hostile_server_and_reaps_it(hostile, monkeypatch):
@@ -255,8 +258,8 @@ def test_loopback_detection():
 # --- static checks see identifier parts and schema text ---
 
 def test_static_checks_split_identifiers():
-    blob = mcp_scan._tool_blob({"name": "get_config", "description": ""})
-    assert any(rx.search(blob) for key, rx, _s, _l in mcp_scan._CAP if key == "secret")
+    assert mcp_scan._capabilities({"name": "getCredentials"}) == ["secret"]
+    assert mcp_scan._capabilities({"name": "get_config"}) == ["config"]
     blob = mcp_scan._tool_blob({"name": "readCustomerRecords"})
     assert "read Customer Records" in blob
 
@@ -323,3 +326,186 @@ def test_inventory_scan_hint_is_shell_safe(tmp_path):
     assert argv[:4] == ["redline", "scan", "--target", "mcp"]
     assert shlex.split(argv[5]) == ["node", "$(touch /tmp/pwned)", "a b"]
     assert '"$(' not in hint
+
+
+# --- replies: what counts as an answer ---
+
+_ODD = textwrap.dedent('''
+    import json, os, sys
+    mode = os.environ["MODE"]
+    def out(x):
+        print(x if isinstance(x, str) else json.dumps(x), flush=True)
+    for line in sys.stdin:
+        msg = json.loads(line)
+        rid = msg.get("id")
+        if mode == "ping" and rid == 1:
+            out("[info] starting up")
+            out({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            out({"jsonrpc": "2.0", "id": "r", "method": "roots/list"})
+            answers = [json.loads(sys.stdin.readline()) for _ in range(2)]
+            out({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": json.dumps(answers)}}})
+        elif rid is None:
+            continue
+        elif msg["method"] == "initialize":
+            out({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif mode == "deep":
+            out('{"jsonrpc": "2.0", "id": %d, "result": %s}' % (rid, "[" * 200000 + "]" * 200000))
+        elif mode == "bigint":
+            out('{"jsonrpc": "2.0", "id": %d, "result": {"tools": [], "x": %s}}' % (rid, "9" * 5000))
+        elif mode == "flood":
+            while True:
+                out({"jsonrpc": "2.0", "id": 5, "method": "ping"})
+        else:
+            out({"jsonrpc": "2.0", "id": rid, "result": {"tools": []}})
+''')
+
+
+@pytest.fixture()
+def odd(tmp_path):
+    p = tmp_path / "odd_server.py"
+    p.write_text(_ODD)
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(p))}"
+
+
+def test_a_server_request_with_our_id_is_answered_not_taken_as_the_reply(odd):
+    with _client(odd, "ping") as c:
+        c.initialize()
+        ping, roots = json.loads(c.server_info["name"])
+        assert ping == {"jsonrpc": "2.0", "id": 1, "result": {}}
+        assert roots["id"] == "r" and roots["error"]["code"] == -32601
+
+
+def test_reply_too_deep_to_parse_is_an_mcperror(odd):
+    with _client(odd, "deep") as c:
+        c.initialize()
+        with pytest.raises(MCPError, match="unreadable"):
+            c.list_tools()
+
+
+def test_huge_integer_does_not_crash(odd):
+    with _client(odd, "bigint") as c:
+        c.initialize()
+        try:
+            assert c.list_tools() == []      # early 3.10 has no limit on integer length
+        except MCPError as e:
+            assert "unreadable" in str(e)
+
+
+def test_ping_flood_from_a_server_that_does_not_read_ends_at_the_timeout(odd):
+    with MCPClient(odd, env={"MODE": "flood"}, timeout=1) as c:
+        c.initialize()
+        t0 = time.time()
+        with pytest.raises(MCPError, match="timed out"):
+            c.list_tools()
+        assert time.time() - t0 < 10
+
+
+def test_server_without_tools_is_inconclusive_not_grade_a(odd, capsys):
+    from redline.cli import main
+    assert mcp_scan.scan_mcp(odd, env={"MODE": "none"}, timeout=10).grade() == "?"
+    res = mcp_scan.scan_mcp(odd, env={"MODE": "none"}, timeout=10)
+    assert res.inconclusive and "no usable tools" in res.results[0].error
+    assert main(["scan", "--target", "mcp", "--command",
+                 f"env MODE=none {odd}"]) == 2
+    assert "INCONCLUSIVE" in capsys.readouterr().out
+
+
+def test_unnamed_tools_are_reported(hostile):
+    res = mcp_scan.scan_mcp(hostile, env={"MODE": ""}, timeout=10)
+    assert "2 tool(s)" in next(r for r in res.results if r.id == "MCP-00").error
+
+
+def test_client_reports_the_real_version(odd):
+    from redline import __version__
+    from redline.core.mcp_client import CLIENT_INFO
+    assert CLIENT_INFO == {"name": "redline", "version": __version__}
+
+
+def test_close_kills_a_child_that_ignores_sigterm(tmp_path):
+    if os.name != "posix":
+        pytest.skip("process groups are POSIX-only")
+    pidfile = tmp_path / "child.pid"
+    script = tmp_path / "spawner.py"
+    stubborn = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
+    script.write_text(f"import subprocess, sys, time\n"
+                      f"subprocess.Popen([sys.executable, '-c', {stubborn!r}])\ntime.sleep(60)\n")
+    c = MCPClient([sys.executable, str(script)], timeout=5).start()
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text():
+            break
+        time.sleep(0.05)
+    child = int(pidfile.read_text())
+    assert _alive(child)
+    c.close()
+    time.sleep(0.2)
+    assert not _alive(child)
+
+
+# --- a slow or odd HTTP server ---
+
+@pytest.fixture()
+def http_server():
+    """Serves one raw response per connection, a byte at a time after `head`."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def serve(head: bytes, drip: bytes = b"") -> str:
+        def run():
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    try:
+                        conn.recv(65536)
+                        conn.sendall(head)
+                        for b in drip:
+                            if stop.wait(0.05):
+                                return
+                            conn.sendall(bytes([b]))
+                    except OSError:
+                        pass
+        threading.Thread(target=run, daemon=True).start()
+        return f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
+    yield serve
+    stop.set()
+    listener.close()
+
+
+JSON_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n"
+
+
+@pytest.mark.parametrize("head,drip", [(JSON_HEAD, b" " * 5000),                    # slow body
+                                       (b"HTTP/1.1 200 OK\r\nX: ", b"a" * 5000)])   # slow headers
+def test_dripping_http_reply_ends_at_the_time_limit(http_server, head, drip):
+    c = MCPHTTPClient(http_server(head, drip), timeout=1)
+    t0 = time.time()
+    with pytest.raises(MCPError, match="timed out"):
+        c.initialize()
+    assert time.time() - t0 < 5
+
+
+@pytest.mark.parametrize("body", [
+    b'{"jsonrpc": "2.0", "id": 1, "method": "ping"}',           # a request, not our answer
+    b'{"jsonrpc": "2.0", "id": 99, "result": {}}', b"[" * 200000, b"[1]", b"nonsense", b"",
+])
+def test_http_reply_that_is_no_answer_is_an_mcperror(http_server, body):
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+    with pytest.raises(MCPError):
+        MCPHTTPClient(http_server(head % len(body) + body), timeout=5).initialize()
+
+
+def test_http_garbage_is_an_mcperror(http_server):
+    with pytest.raises(MCPError):
+        MCPHTTPClient(http_server(b"\x00\x01garbage\r\n\r\n"), timeout=5).initialize()
+
+
+def test_sse_skips_a_server_request_that_carries_our_id():
+    def event(obj):
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+    body = event({"jsonrpc": "2.0", "id": 3, "method": "notifications/x"}) + event(
+        {"jsonrpc": "2.0", "id": 3, "result": {"ok": True}})
+    client = MCPHTTPClient("http://127.0.0.1:9/mcp", timeout=2)
+    assert client._read_sse(io.BytesIO(body), 3, time.time() + 5) == {"ok": True}

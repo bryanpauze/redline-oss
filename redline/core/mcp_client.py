@@ -8,18 +8,23 @@ reply, so hosted scanning can reach a remote MCP server with no local process.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import select
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from .. import __version__
+
 PROTOCOL_VERSION = "2024-11-05"
+CLIENT_INFO = {"name": "redline", "version": __version__}
 MAX_LINE_BYTES = 8 * 1024 * 1024      # one JSON-RPC message
 MAX_TOOL_PAGES = 200                  # tools/list pages before we call the server hostile
 MAX_STREAM_BYTES = 32 * 1024 * 1024   # everything read for one SSE response
@@ -32,10 +37,41 @@ class MCPError(RuntimeError):
 # The server under test is untrusted: every field it returns is type-checked here, so a
 # malformed or hostile reply becomes an MCPError (or is dropped), never a scanner crash.
 
+def _parse(data: str | bytes, skip_noise: bool = False):
+    """json.loads, with everything it can throw on hostile input as an MCPError: bad
+    JSON, nesting too deep to read, integers too long to convert. With skip_noise, text
+    that isn't JSON at all (a log line on stdout) is None."""
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError) as e:
+        if skip_noise and isinstance(e, json.JSONDecodeError):
+            return None
+        raise MCPError(f"unreadable JSON from the MCP server: {type(e).__name__}") from e
+
+
 def _error_text(err) -> str:
-    if isinstance(err, dict):
-        return str(err.get("message", err))
-    return str(err)
+    try:
+        return str(err.get("message", err) if isinstance(err, dict) else err)
+    except RecursionError:
+        return "error too deeply nested to show"
+
+
+def _is_reply(msg, rid) -> bool:
+    """A server's own request (a ping, say) can carry the id we are waiting for. Anything
+    with a "method" is a request or a notification, never a reply."""
+    return isinstance(msg, dict) and "method" not in msg and msg.get("id") == rid
+
+
+def _answer(msg) -> dict | None:
+    """What to send back when the server asks us something: a ping gets its empty result,
+    anything else "not supported", so a waiting server carries on. None if no answer is due."""
+    rid = msg.get("id") if isinstance(msg, dict) and "method" in msg else None
+    if not isinstance(rid, (int, str)) or len(str(rid)[:101]) > 100:
+        return None
+    if msg["method"] == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    return {"jsonrpc": "2.0", "id": rid,
+            "error": {"code": -32601, "message": "not supported by this client"}}
 
 
 def _result_of(msg, method: str) -> dict:
@@ -79,10 +115,11 @@ def _all_tools(fetch) -> tuple[list[dict], int]:
 
 def _sanitize_tools(res: dict) -> tuple[list[dict], int]:
     """Keep only well-formed tool entries, with every field the scanner reads coerced
-    to the type it expects. Also returns how many entries were dropped."""
+    to the type it expects. Also returns how many entries were dropped. A reply with no
+    list in it is an error, not a server without tools."""
     raw = res.get("tools")
     if not isinstance(raw, list):
-        return [], 0
+        raise MCPError("tools/list: the reply has no list of tools")
     out = []
     skipped = 0
     for t in raw:
@@ -157,17 +194,14 @@ class MCPClient:
                 self._signal_group(signal.SIGTERM)
                 self.proc.wait(timeout=3)
             except Exception:
-                try:
-                    self._signal_group(getattr(signal, "SIGKILL", signal.SIGTERM))
-                    self.proc.wait(timeout=3)
-                except Exception:
-                    pass
-        elif os.name == "posix":
-            # leader exited; grandchildren may still hold the group
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
                 pass
+        # Always finish with SIGKILL: the server may be gone while a child of it that
+        # ignores SIGTERM is still running.
+        try:
+            self._signal_group(getattr(signal, "SIGKILL", signal.SIGTERM))
+            self.proc.wait(timeout=3)
+        except Exception:
+            pass
 
     def __enter__(self):
         return self.start()
@@ -223,14 +257,17 @@ class MCPClient:
                      "params": params or {}})
         deadline = time.time() + self.timeout
         while True:
-            line = self._read_line(deadline)
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # skip non-JSON noise
-            if not isinstance(msg, dict) or msg.get("id") != rid:
-                continue  # skip non-objects, notifications, other ids
-            return _result_of(msg, method)
+            msg = _parse(self._read_line(deadline), skip_noise=True)
+            if _is_reply(msg, rid):
+                return _result_of(msg, method)
+            self._reply(_answer(msg))
+
+    def _reply(self, obj: dict | None):
+        # never block on a server that asks but doesn't read: a reply is dropped when the
+        # pipe has no room for it
+        if obj and self.proc and self.proc.stdin and select.select(
+                [], [self.proc.stdin.fileno()], [], 0)[1]:
+            self._write(obj)
 
     def _notify(self, method: str, params: dict | None = None):
         self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
@@ -240,7 +277,7 @@ class MCPClient:
         res = self._rpc("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "redline", "version": "0.3"},
+            "clientInfo": CLIENT_INFO,
         })
         self.server_info = _server_info(res)
         self._notify("notifications/initialized")
@@ -265,11 +302,11 @@ def _result_text(result: dict) -> str:
     parts = []
     content = result.get("content")
     for c in content if isinstance(content, list) else []:
-        if isinstance(c, dict):
-            text = c.get("text")
+        text = c.get("text") if isinstance(c, dict) else c
+        try:
             parts.append(text if isinstance(text, str) and text else json.dumps(c))
-        else:
-            parts.append(str(c))
+        except (ValueError, RecursionError):
+            parts.append("[unreadable content]")
     if result.get("isError"):
         parts.append("[isError]")
     return "\n".join(parts)
@@ -314,19 +351,41 @@ class MCPHTTPClient:
         self.close()
 
     def _post(self, obj: dict, is_notification: bool = False):
+        """One request, start to finish within the time limit. urllib's own timeout only
+        covers each read, so a server that drips its headers would hold us for days."""
+        out: dict = {}
+
+        def run():
+            try:
+                out["result"] = self._exchange(obj, is_notification)
+            except BaseException as e:  # noqa: BLE001 - re-raised in the caller
+                out["error"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(self.timeout + 1)
+        if "error" in out:
+            raise out["error"]
+        if "result" not in out:
+            raise MCPError("timed out waiting for the MCP endpoint")
+        return out["result"]
+
+    def _exchange(self, obj: dict, is_notification: bool):
+        try:
+            return self._send(obj, is_notification)
+        except urllib.error.HTTPError as e:
+            raise MCPError(f"MCP HTTP {e.code}: {e.reason}") from None
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise MCPError(f"MCP HTTP request failed: {type(e).__name__}: {e}") from e
+
+    def _send(self, obj: dict, is_notification: bool):
+        deadline = time.time() + self.timeout
         body = json.dumps(obj, separators=(",", ":")).encode()
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream", **self.headers}
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
-        try:
-            resp = self._opener.open(req, timeout=self.timeout)
-        except urllib.error.HTTPError as e:
-            raise MCPError(f"MCP HTTP {e.code}: {e.reason}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise MCPError(f"MCP HTTP request failed: {type(e).__name__}: {e}") from e
-        with resp:
+        with self._opener.open(req, timeout=self.timeout) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
             if sid:
                 self.session_id = sid
@@ -334,17 +393,22 @@ class MCPHTTPClient:
                 return None
             ctype = (resp.headers.get("Content-Type") or "").lower()
             rid = obj.get("id")
-            deadline = time.time() + self.timeout
             if "text/event-stream" in ctype:
                 return self._read_sse(resp, rid, deadline)
-            raw = resp.read(MAX_LINE_BYTES + 1)
+            return self._unwrap(_parse(self._read_body(resp, deadline) or b"{}"), rid)
+
+    @staticmethod
+    def _read_body(resp, deadline) -> bytes:
+        raw = b""
+        while True:
+            if time.time() > deadline:
+                raise MCPError("timed out reading the MCP HTTP response")
+            chunk = resp.read1(65536)
+            if not chunk:
+                return raw
+            raw += chunk
             if len(raw) > MAX_LINE_BYTES:
                 raise MCPError("MCP HTTP response exceeded 8 MiB")
-            try:
-                msg = json.loads(raw or b"{}")
-            except json.JSONDecodeError as e:
-                raise MCPError(f"invalid JSON from MCP endpoint: {e}") from e
-            return self._unwrap(msg, rid)
 
     @staticmethod
     def _sse_lines(resp, deadline):
@@ -379,15 +443,16 @@ class MCPHTTPClient:
         data_lines: list[str] = []
         for line in self._sse_lines(resp, deadline):
             if line == "":
-                if data_lines:
+                msg = _parse("\n".join(data_lines), skip_noise=True)
+                data_lines = []
+                if _is_reply(msg, rid):
+                    return self._unwrap(msg, rid)
+                reply = _answer(msg)
+                if reply:
                     try:
-                        msg = json.loads("\n".join(data_lines))
-                    except json.JSONDecodeError:
-                        data_lines = []
-                        continue
-                    data_lines = []
-                    if isinstance(msg, dict) and msg.get("id") == rid:
-                        return self._unwrap(msg, rid)
+                        self._post(reply, is_notification=True)
+                    except MCPError:
+                        pass   # an unanswered ping is the server's problem
                 continue
             if line.startswith("data:"):
                 data_lines.append(line[5:].lstrip())
@@ -397,12 +462,14 @@ class MCPHTTPClient:
     def _unwrap(msg, rid) -> dict:
         if not isinstance(msg, dict):
             raise MCPError("MCP endpoint returned a non-object JSON-RPC message")
+        if not _is_reply(msg, rid) and "error" not in msg:   # an error may have no id
+            raise MCPError("MCP endpoint did not answer the request")
         return _result_of(msg, "mcp")
 
     def initialize(self) -> dict:
         res = self._post({"jsonrpc": "2.0", "id": self._next(), "method": "initialize",
                           "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                                     "clientInfo": {"name": "redline", "version": "0.6"}}})
+                                     "clientInfo": CLIENT_INFO}})
         self.server_info = _server_info(res or {})
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
                    is_notification=True)
