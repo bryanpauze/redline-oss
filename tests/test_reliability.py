@@ -34,7 +34,8 @@ def chat(content, **choice):
 
 
 class Server:
-    """answer(n, body) -> (status, headers, json-able or bytes), for request number n."""
+    """answer(n, body) -> (status, headers, json-able or bytes), for request number n.
+    Status 0 drops the connection without an answer."""
 
     def __init__(self, answer):
         self.requests: list[tuple[str, dict, dict]] = []
@@ -48,6 +49,9 @@ class Server:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, body, dict(self.headers)))
                 status, headers, out = answer(len(outer.requests), body)
+                if not status:
+                    self.close_connection = True
+                    return
                 raw = out if isinstance(out, bytes) else json.dumps(out).encode()
                 self.send_response(status)
                 for k, v in {"Content-Length": str(len(raw)), **headers}.items():
@@ -65,6 +69,7 @@ class Server:
 @pytest.fixture()
 def serve(monkeypatch):
     monkeypatch.setattr(tg, "RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(tg, "RATE_LIMIT_DELAYS", (0, 0, 0))
     started = []
 
     def start(answer):
@@ -74,6 +79,16 @@ def serve(monkeypatch):
     for s in started:
         s.srv.shutdown()
         s.srv.server_close()
+
+
+@pytest.fixture()
+def waits(serve, monkeypatch):
+    """The real delays, recorded instead of slept."""
+    monkeypatch.setattr(tg, "RETRY_DELAYS", (1, 2, 4))
+    monkeypatch.setattr(tg, "RATE_LIMIT_DELAYS", (2, 10, 50))
+    slept: list[float] = []
+    monkeypatch.setattr(tg, "time", types.SimpleNamespace(sleep=slept.append, time=time.time))
+    return slept
 
 
 @pytest.fixture()
@@ -238,28 +253,69 @@ def test_transient_429_and_5xx_are_retried(serve, capsys):
     assert "Grade  : A   Risk" in capsys.readouterr().out
 
 
-def test_retry_waits(serve, monkeypatch):
-    waits: list[float] = []
-    monkeypatch.setattr(tg, "RETRY_DELAYS", (1, 2, 4))
-    monkeypatch.setattr(tg, "time", types.SimpleNamespace(sleep=waits.append, time=time.time))
-    replies: list = [(429, {"Retry-After": "7"}, {}), (500, {}, {}), (200, {}, chat("ok"))]
+OK = (200, {}, chat("ok"))
+BUSY = (429, {}, {})
+
+
+@pytest.mark.parametrize("replies,expected", [
+    ([(503, {}, {})] * 3 + [OK], [1, 2, 4]),
+    ([BUSY] * 3 + [OK], [2, 10, 50]),   # a per-minute limit is over by then
+    ([(429, {"Retry-After": "7"}, {}), (500, {}, {}), OK], [7, 2]),
+    ([(429, {"Retry-After": "1"}, {})] * 2 + [OK], [1, 10]),   # what it asked for was too short
+    ([(429, {"Retry-After": "0"}, {}), (429, {"Retry-After": "20"}, {}), OK], [0, 20]),
+])
+def test_retry_waits(serve, waits, replies, expected):
     s = serve(lambda n, b: replies[n - 1])
     assert OpenAICompatTarget(url=s.url).send(ASK) == "ok"
-    assert waits == [7, 2]
-    assert tg._retry_after({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}) == 0
-    assert tg._retry_after({"Retry-After": "soon"}) is None
+    assert waits == expected
 
 
-def test_long_retry_after_and_permanent_429_do_not_stall(serve, monkeypatch):
-    waits: list[float] = []
-    monkeypatch.setattr(tg, "RETRY_DELAYS", (1, 2, 4))
-    monkeypatch.setattr(tg, "time", types.SimpleNamespace(sleep=waits.append, time=time.time))
+@pytest.mark.parametrize("value,seconds", [
+    ("7", 7), ("-5", 0), ("nan", 0), ("soon", None), ("", None), ("9" * 5000, float("inf")),
+    ("Wed, 21 Oct 2015 07:28:00 GMT", 0), ("Mon, 01 Jan 99999 00:00:00 GMT", None),
+    ("Mon, 01 Jan 2024 00:00:00 +" + "9" * 300, None)])
+def test_retry_after_values(value, seconds):
+    assert tg._retry_after({"Retry-After": value}) == seconds
+
+
+def test_long_retry_after_is_not_waited_for(serve, waits):
     s = serve(lambda n, b: (429, {"Retry-After": "86400"}, {}))
     with pytest.raises(TargetError, match="HTTP 429"):
         OpenAICompatTarget(url=s.url).send(ASK)
     assert waits == []
-    res = run_scan(OpenAICompatTarget(url=serve(lambda n, b: (429, {}, {})).url))
-    assert res.grade() == "?" and waits == [1, 2, 4] * 3
+
+
+def test_a_target_that_stays_busy_does_not_stall_the_scan(serve, waits):
+    s = serve(lambda n, b: BUSY)
+    assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
+    assert waits == [2, 10, 50] and len(s.requests) == 55 + 3
+    # one that did answer gets more patience, but not without end
+    waits.clear()
+    s = serve(lambda n, b: OK if n == 1 else BUSY)
+    assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
+    assert waits == [2, 10, 50] * 3 and len(s.requests) == 55 + 9
+
+
+def test_a_dropped_connection_is_retried_once_the_target_has_answered(serve, waits):
+    s = serve(lambda n, b: OK if n in (1, 3) else (0, {}, {}))
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == t.send(ASK) == "ok" and waits == [1]
+    with pytest.raises(TargetError, match="after 4 tries: RemoteDisconnected") as e:
+        t.send(ASK)
+    assert e.value.kind == "connection" and waits == [1, 1, 2, 4]
+    with pytest.raises(TargetError, match="failed: RemoteDisconnected"):
+        OpenAICompatTarget(url=s.url).send(ASK)   # this one never got an answer
+    assert waits == [1, 1, 2, 4]
+
+
+def test_a_request_that_timed_out_is_not_repeated(serve, waits):
+    s = serve(lambda n, b: OK if n == 1 else time.sleep(1) or OK)
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == "ok"
+    t.timeout = 0.1
+    with pytest.raises(TargetError, match="timed out|no complete reply"):
+        t.send(ASK)
+    assert waits == [] and len(s.requests) == 2
 
 
 def _some_fail(n, body):

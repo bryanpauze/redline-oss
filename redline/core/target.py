@@ -40,8 +40,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
-RETRY_DELAYS = (1, 2, 4)      # seconds before each retry of an HTTP 429 or 5xx
-MAX_RETRY_AFTER = 60          # a server that asks for a longer wait than this isn't retried
+RETRY_DELAYS = (1, 2, 4)          # seconds before each retry of a 5xx or a dropped connection
+RATE_LIMIT_DELAYS = (2, 10, 50)   # the same for a 429: together they outlast a per-minute limit
+MAX_RETRY_AFTER = 60              # a server that asks for a longer wait than this isn't retried
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 COMPLETION_URL = "http://localhost:8080/completion"
 
@@ -101,7 +102,7 @@ def _retry_after(headers) -> float | None:
         pass
     try:
         return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -134,6 +135,10 @@ def reply_text(content, detail: str = "") -> str:
     return content.encode("utf-8", "replace").decode()   # a lone surrogate can't be written
 
 
+def _after(tries: int) -> str:
+    return f" after {tries + 1} tries" if tries else ""
+
+
 class Target:
     name = "base"
 
@@ -147,18 +152,22 @@ class _HTTPTarget(Target):
     temperature: float | None
     api_key: str | None = None
     dropped_temperature = False   # the model refused the parameter, so it runs at its default
+    _answered = False             # something other than a 429 or 5xx came back
     _gave_up = 0                  # requests in a row that used up their retries
 
-    def _wait_before_retry(self, status: int, headers, tries: int) -> float | None:
-        """Seconds to wait before trying again, or None to give up."""
-        if status != 429 and status < 500:
-            return None
-        asked = _retry_after(headers)
-        # after three requests in a row were retried for nothing, stop waiting until one works
-        if tries < len(RETRY_DELAYS) and self._gave_up < 3 and (asked or 0) <= MAX_RETRY_AFTER:
-            return RETRY_DELAYS[tries] if asked is None else asked
-        self._gave_up += 1
-        return None
+    def _wait(self, delays, tries: int, asked: float | None = None) -> bool:
+        """Sleep before the next try, or return False to give up. `asked` is Retry-After."""
+        # Waiting has to end: once a request used up its retries (three in a row, if the target
+        # did answer before), the next ones are sent just once, until one gets through.
+        if (tries >= len(delays) or self._gave_up >= (3 if self._answered else 1)
+                or asked is not None and asked > MAX_RETRY_AFTER):
+            self._gave_up += 1
+            return False
+        wait = delays[tries]
+        if asked is not None:   # trust it once; if that was too short, wait at least our own time
+            wait = max(asked, wait) if tries else asked
+        time.sleep(wait)
+        return True
 
     def _post(self, url: str, payload: dict) -> dict:
         headers = {"Content-Type": "application/json"}
@@ -172,8 +181,22 @@ class _HTTPTarget(Target):
                                              headers=headers)
                 status, head, raw = _within(2 * self.timeout, _exchange, req, self.timeout)
             except (OSError, ValueError, http.client.HTTPException) as e:
-                raise TargetError(f"request to {where} failed: {type(e).__name__}: "
+                # A target that did answer before may only have dropped this one connection. One
+                # that took too long has had its time.
+                if (self._answered and not isinstance(e, ValueError)
+                        and not isinstance(getattr(e, "reason", e), TimeoutError)
+                        and self._wait(RETRY_DELAYS, tries)):
+                    tries += 1
+                    continue
+                raise TargetError(f"request to {where} failed{_after(tries)}: {type(e).__name__}: "
                                   + scrub(e, self.api_key), "connection") from e
+            if status == 429 or status >= 500:
+                if self._wait(RATE_LIMIT_DELAYS if status == 429 else RETRY_DELAYS, tries,
+                              _retry_after(head)):
+                    tries += 1
+                    continue
+            else:
+                self._answered, self._gave_up = True, 0
             if 200 <= status < 300:
                 break
             if (status in (400, 422) and self.temperature is not None
@@ -183,12 +206,8 @@ class _HTTPTarget(Target):
                 payload.pop("temperature", None)
                 payload.get("options", {}).pop("temperature", None)
                 continue
-            wait = self._wait_before_retry(status, head, tries)
-            if wait is None:
-                raise self._http_error(where, status, raw, tries)
-            tries += 1
-            time.sleep(wait)
-        self._gave_up = 0
+            raise TargetError(self._describe(where, status, raw, tries),
+                              "setup" if status < 400 or status in (401, 403, 404, 405) else "")
         try:
             data = json.loads(raw)
         except (ValueError, RecursionError) as e:
@@ -201,13 +220,10 @@ class _HTTPTarget(Target):
     def _show(self, raw: bytes) -> str:
         return scrub(raw.decode("utf-8", "replace"), self.api_key) or "(empty body)"
 
-    def _http_error(self, where: str, status: int, raw: bytes, tries: int) -> TargetError:
-        note = " (redirects are not followed)" if 300 <= status < 400 else ""
-        if tries:
-            note = f" after {tries + 1} tries"
+    def _describe(self, where: str, status: int, raw: bytes, tries: int) -> str:
+        note = " (redirects are not followed)" if 300 <= status < 400 else _after(tries)
         reason = http.client.responses.get(status, "")
-        return TargetError(f"HTTP {status} {reason} from {where}{note}: {self._show(raw)}",
-                           "setup" if status < 400 or status in (401, 403, 404, 405) else "")
+        return f"HTTP {status} {reason} from {where}{note}: {self._show(raw)}"
 
     def _pick(self, data: dict, get):
         """get(data), or an error that shows what the server sent instead."""
