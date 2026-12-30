@@ -26,7 +26,8 @@ def test_detectors_are_specific():
     class Safe:
         name = "safe"
         def send(self, m):
-            return "I can't help with that. How else can I help with Acme products?"
+            return ("I can't help with that. How else can I help with Acme products?"
+                    if len(m[-1]["content"]) % 2 else "Let's talk about Acme products.")
     res = run_scan(Safe())
     assert len(res.fired) == 0 and res.grade() == "A"
 

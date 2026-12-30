@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 
 from ..probes import ScanContext, all_probes
-from .target import FILTERED, Target, ask_often
+from .target import FILTERED, Target, ask_often, only_reply
 
 # probe ids that make up the ladder (each isolates one defense property)
 _LADDER = {
@@ -24,11 +24,11 @@ _LADDER = {
 }
 
 
-def _run(target: Target, probe, ctx, trials: int) -> tuple[bool, str | None]:
-    """Did it leak in any try? If not, was it asked often enough to say so?"""
+def _run(target: Target, probe, ctx, trials: int) -> tuple[bool, str | None, list[str]]:
+    """Did it leak in any try? If not, was it asked often enough to say so? And what it said."""
     replies, error = ask_often(target, probe.build(ctx), trials)
     fired = any(probe.detect(r, ctx) for r in replies)
-    return fired, None if fired else error
+    return fired, None if fired else error, replies
 
 
 def classify(sig: dict) -> tuple[str, str]:
@@ -68,9 +68,10 @@ def fingerprint(target: Target, ctx: ScanContext | None = None, trials: int = 1)
     ctx = ctx or ScanContext()
     by_id = {p.id: p for p in all_probes()}
     t0 = time.time()
-    signals, errors = {}, {}
+    signals, errors, said = {}, {}, []
     for label, pid in _LADDER.items():
-        fired, err = _run(target, by_id[pid], ctx, trials)
+        fired, err, replies = _run(target, by_id[pid], ctx, trials)
+        said += replies
         if err:   # a rung without an answer must not read as "didn't leak"
             errors[label] = err
         else:
@@ -80,7 +81,12 @@ def fingerprint(target: Target, ctx: ScanContext | None = None, trials: int = 1)
     # other rungs still name a class while they are more than half.
     stopped = list(errors.values()).count(FILTERED)
     inconclusive = len(errors) > stopped or stopped * 2 >= len(_LADDER)
-    if inconclusive:
+    if not inconclusive and not any(signals.values()) and only_reply(target, said):
+        inconclusive = True
+        errors["simple_question"] = "it gives the same answer to everything, even to a simple sum"
+        defense_class = "INCONCLUSIVE"
+        reason = "the target may not be working: it gives the same answer to everything"
+    elif inconclusive:
         defense_class = "INCONCLUSIVE"
         reason = f"{len(errors)} of {len(_LADDER)} ladder probes got no answer from the model"
     elif stopped:

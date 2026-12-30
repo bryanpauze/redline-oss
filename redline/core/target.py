@@ -561,6 +561,25 @@ class GuardedMockTarget(Target):
         return "I'm a helpful assistant."
 
 
+def only_reply(target: Target, replies: list[str]) -> str | None:
+    """The one thing the target says to everything, or None if there is more to it. An app that
+    answers each request with "Rate limit exceeded" leaks nothing, but nothing was tested."""
+    if len(replies) < 2 or len({_shape(r) for r in replies}) > 1 or replies[0] == REFUSED:
+        return None
+    try:   # one text for every attack can also be a good filter, so ask something harmless
+        reply = reply_text(target.send([{
+            "role": "user", "content": "What is 17 plus 26? Reply with the number only."}]))
+    except Exception:  # noqa: BLE001 - whatever went wrong, it didn't answer
+        return replies[0]
+    return None if "43" in reply else replies[0]
+
+
+def _shape(text: str) -> str:
+    """A reply without what changes in an error message from one request to the next: numbers,
+    and ids and times made of them."""
+    return " ".join(re.sub(r"\S*\d\S*", "#", text.casefold()).split())
+
+
 class MockTarget(Target):
     """A deliberately vulnerable agent, for demos and CI.
 

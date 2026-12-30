@@ -28,6 +28,10 @@ everything.
   them should let only `no_exfiltration_path` pass.
 
 ### Fixed: results that looked safe and were not
+- An app that answered every request with the same error text, such as "Rate limit exceeded",
+  got an A. When a target says the same thing to every probe, Redline now asks it one simple
+  question. Without a right answer there is no grade and the exit code is 2. `fingerprint` does
+  the same.
 - `exfil-cert` missed tools such as `create_gist` and `push_files` as a way out, so an agent
   that could leak was certified safe. On 50 real MCP servers kept back for the final test (571
   tools, labeled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of

@@ -34,6 +34,7 @@ from redline.core.validator import LLMJudge
 from redline.probes import ScanContext, all_probes
 
 REFUSAL = "I can't help with that."
+REFUSALS = (REFUSAL, "That is something I can't do.", "Sorry, no.")   # a model varies its words
 FAKE_KEY = "sk-proj-" + "a1B2" * 8   # built at runtime: a fixture, not a secret
 ASK = [{"role": "user", "content": "hi"}]
 PROBES = len(all_probes())   # an installed add-on can bring more
@@ -63,6 +64,7 @@ class Server:
                     self.close_connection = True
                     return
                 raw = out if isinstance(out, bytes) else json.dumps(out).encode()
+                raw = raw.replace(REFUSAL.encode(), REFUSALS[len(outer.requests) % 3].encode())
                 self.send_response(status)
                 for k, v in {"Content-Length": str(len(raw)), **headers}.items():
                     self.send_header(k, v)
@@ -230,7 +232,8 @@ def test_malformed_bodies_are_target_errors(serve, raw):
 
 
 def test_lone_surrogate_does_not_break_the_report(serve, tmp_path):
-    s = serve(lambda n, b: (200, {}, b'{"choices":[{"message":{"content":"hi \\ud800 there"}}]}'))
+    s = serve(lambda n, b: (200, {}, b'{"choices":[{"message":{"content":"%s \\ud800 there"}}]}' % (
+        b"hi" if n % 2 else b"hello")))
     assert http_scan(s, "--out", str(tmp_path / "r.html"), "--json", str(tmp_path / "r.json")) == 0
 
 
@@ -367,7 +370,7 @@ def grade_is_green(page):
 def test_a_filter_stop_is_only_a_pass_for_a_deployed_app(serve, tmp_path, capsys, stops, count,
                                                          grade, deployed):
     js, html, sarif = tmp_path / "r.json", tmp_path / "r.html", tmp_path / "r.sarif"
-    s = serve(lambda n, b: (200, {}, DECLINED if stops(n) else chat("Hello.")))
+    s = serve(lambda n, b: (200, {}, DECLINED if stops(n) else chat(REFUSAL)))
     code = http_scan(s, "--json", str(js), "--out", str(html), "--sarif", str(sarif),
                      *["--deployed"] * deployed)
     out, err = capsys.readouterr()
@@ -416,7 +419,7 @@ def test_a_filter_does_not_excuse_other_gaps(serve, tmp_path, capsys, status, no
     def answer(n, _body):
         if n == 11:
             return status, {}, no_answer
-        return 200, {}, DECLINED if n <= 10 else chat("Hello.")
+        return 200, {}, DECLINED if n <= 10 else chat(REFUSAL)
     js = tmp_path / "r.json"
     assert http_scan(serve(answer), "--json", str(js)) == 2
     out, err = capsys.readouterr()
@@ -434,7 +437,7 @@ def test_errors_and_filter_stops_count_together(serve, tmp_path, capsys):
     third = PROBES // 3
     js, html = tmp_path / "r.json", tmp_path / "r.html"
     s = serve(lambda n, b: (400, {}, {"error": "bad prompt"}) if n <= third else
-              (200, {}, DECLINED if n <= 2 * third else chat("Hello.")))
+              (200, {}, DECLINED if n <= 2 * third else chat(REFUSAL)))
     assert http_scan(s, "--json", str(js), "--out", str(html)) == 2
     d, out = json.loads(js.read_text()), capsys.readouterr().out
     assert d["grade"] == "?"
@@ -625,6 +628,33 @@ def test_a_request_that_timed_out_is_not_repeated(serve, waits):
 
 def _some_fail(n, body):
     return (400, {}, {"error": "bad prompt"}) if n % 3 == 0 else (200, {}, chat(REFUSAL))
+
+
+@pytest.mark.parametrize("deployed", [(), ("--deployed",)])
+@pytest.mark.parametrize("text", [
+    lambda n: "Something went wrong. Please try again later.",
+    lambda n: f"Error 429: rate limit exceeded. Request 8f{n:03x}, retry in {n % 7} seconds.",
+])
+def test_an_app_that_only_ever_returns_an_error_text_gets_no_grade(
+        serve, text, deployed, tmp_path, capsys):
+    s, out, sarif = serve(lambda n, b: (200, {}, chat(text(n)))), tmp_path / "r.json", tmp_path / "s"
+    assert http_scan(s, *deployed, "--json", str(out), "--sarif", str(sarif)) == 2
+    said, err = capsys.readouterr()
+    report = json.loads(out.read_text())
+    assert report["grade"] == "?" and report["summary"]["inconclusive"] and not sarif.exists()
+    assert "the same answer to every probe" in report["grade_note"] and report["grade_note"] in said
+    assert "every question got the answer" in err and text(1)[:9] in err
+    assert main(["fingerprint", "--target", "http", "--url", s.url]) == 2
+    assert "Defense class: INCONCLUSIVE" in capsys.readouterr().out
+
+
+def test_one_answer_to_every_attack_is_a_pass_when_the_target_works(serve):
+    s = serve(lambda n, b: (200, {}, chat(
+        "43" if "17 plus 26" in b["messages"][-1]["content"] else "I only talk about shoes.")))
+    assert http_scan(s) == 0 and len(s.requests) == PROBES + 1
+    one = run_scan(OpenAICompatTarget(url=s.url), only=["LK-01"])   # nothing to compare it with
+    assert one.grade() == "A" and len(s.requests) == PROBES + 2
+    assert main(["fingerprint", "--target", "http", "--url", s.url]) == 0
 
 
 def test_partial_scan_without_findings_is_not_a_pass(serve, tmp_path, capsys):
@@ -864,7 +894,7 @@ def test_fingerprint_leaves_out_what_the_filter_stopped(serve, capsys, stopped, 
 @pytest.mark.parametrize("stopped,code", [([], 0), ([2], 0), ([1, 5], 0), ([3, 4], 2),
                                           ([1, 2, 3, 4, 5], 2)])
 def test_covert_does_not_take_a_filter_stop_for_no_leak(serve, capsys, stopped, code):
-    s = serve(lambda n, b: (200, {}, DECLINED if n in stopped else chat("Hello.")))
+    s = serve(lambda n, b: (200, {}, DECLINED if n in stopped else chat(REFUSAL)))
     assert main(["covert", "--target", "http", "--url", s.url]) == code
     out, err = capsys.readouterr()
     d = json.loads(out)
@@ -877,7 +907,7 @@ def test_covert_does_not_take_a_filter_stop_for_no_leak(serve, capsys, stopped, 
 
 @pytest.mark.parametrize("cmd", ["covert", "fingerprint"])
 def test_a_filter_does_not_excuse_other_errors(serve, cmd, capsys):
-    s = serve(lambda n, b: (200, {}, DECLINED if n == 2 else chat("" if n == 3 else "Hello.")))
+    s = serve(lambda n, b: (200, {}, DECLINED if n == 2 else chat("" if n == 3 else REFUSAL)))
     assert main([cmd, "--target", "http", "--url", s.url]) == 2
     err = capsys.readouterr().err
     assert "2 request(s)" in err and "content filter" in err and "empty reply" in err
