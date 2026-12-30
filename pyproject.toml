@@ -48,6 +48,9 @@ version = {attr = "redline.__version__"}
 [tool.setuptools.packages.find]
 include = ["redline*"]
 
+[tool.setuptools.package-data]
+redline = ["py.typed"]   # so that type checkers use the package's own type hints
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
