@@ -27,6 +27,8 @@ everything.
   whose description doesn't settle it. Certificates are version `v2` now. A script that reads
   them should let only `no_exfiltration_path` pass.
 
+- The Claude target uses `claude-opus-5-6` when you name no model.
+
 ### Fixed: results that looked safe and were not
 - An app that answered every request with the same error text, such as "Rate limit exceeded",
   got an A. When a target says the same thing to every probe, Redline now asks it one simple
@@ -114,6 +116,9 @@ everything.
 - ATLAS ids follow MITRE's December 2026 release, which had retired two that 28 checks used.
   OWASP names give the 2026 number too. The NIST table uses NIST's own titles, and no longer
   counts three entries that are for predictive AI only.
+
+- The HTML report listed the probes in a fixed order, so checks that passed stood above the
+  findings. The worst finding comes first now.
 
 ### Security
 - Certificates now sign their date and key version too. Certificates from 0.2.0 still verify,

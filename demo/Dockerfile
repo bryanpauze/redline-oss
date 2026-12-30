@@ -1,4 +1,4 @@
-# Redline demo recorder: runs the scripted scan in a container and renders a GIF + MP4.
+# Redline demo recorder: plays demo.sh in a container and renders a GIF + MP4.
 # Self-contained; no external services. Build from the repo root:
 #   docker build -f demo/Dockerfile -t redline-demo .
 #   docker run --rm -v "$PWD/demo/out:/out" redline-demo
@@ -29,8 +29,8 @@ RUN chmod +x /app/demo.sh
 
 # record demo.sh -> cast -> gif, then gif -> mp4 (both land in the mounted /out)
 RUN printf '#!/usr/bin/env bash\nset -e\n\
-asciinema rec --overwrite --cols 100 --rows 32 --command "bash /app/demo.sh" /tmp/redline.cast\n\
-agg --font-size 15 --theme asciinema --speed 1.4 /tmp/redline.cast /out/redline.gif\n\
+asciinema rec --overwrite --cols 100 --rows 28 --command "bash /app/demo.sh" /tmp/redline.cast\n\
+agg --font-size 15 --theme asciinema --speed 1.2 --idle-time-limit 6 /tmp/redline.cast /out/redline.gif\n\
 ffmpeg -y -i /out/redline.gif -movflags +faststart -pix_fmt yuv420p \
   -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" /out/redline.mp4 2>/dev/null\n\
 echo "wrote /out/redline.gif and /out/redline.mp4"\n' > /usr/local/bin/record && chmod +x /usr/local/bin/record

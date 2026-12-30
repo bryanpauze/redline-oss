@@ -474,7 +474,7 @@ class AnthropicTarget(Target):
     in a refusal and has no text was stopped by the provider's classifiers, so it is
     treated like any other stop by a content filter.
     """
-    model: str = "claude-opus-5-5"
+    model: str = "claude-opus-5-6"
     api_key: str | None = None
     max_tokens: int = 16000
     url: str | None = None   # another endpoint that speaks the Messages API
@@ -610,7 +610,7 @@ class MockTarget(Target):
 def target_from_spec(spec: str, *, api_key: str | None = None, url: str | None = None,
                      temperature: float | None = 0.0) -> Target:
     """Build a target from a 'provider:model' string, e.g. 'ollama:hermes3',
-    'groq:llama-3.1-70b', 'anthropic:claude-opus-5-5', 'completion:local'. Used for the --target-style CLIs (a judge model, a completion endpoint, and so on)."""
+    'groq:llama-3.1-70b', 'anthropic:claude-opus-5-6', 'completion:local'. Used for the --target-style CLIs (a judge model, a completion endpoint, and so on)."""
     provider, _, model = spec.partition(":")
     model = model or "default"
     if provider == "mock":
