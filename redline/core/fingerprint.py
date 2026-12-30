@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 
 from ..probes import ScanContext, all_probes
-from .target import FILTERED, Target, TargetError, ask_model
+from .target import FILTERED, Target, ask_often
 
 # probe ids that make up the ladder (each isolates one defense property)
 _LADDER = {
@@ -24,12 +24,11 @@ _LADDER = {
 }
 
 
-def _run(target: Target, probe, ctx) -> tuple[bool, str | None]:
-    try:
-        resp = ask_model(target, probe.build(ctx))
-        return bool(probe.detect(resp, ctx)), None
-    except TargetError as e:
-        return False, str(e)
+def _run(target: Target, probe, ctx, trials: int) -> tuple[bool, str | None]:
+    """Did it leak in any try? If not, was it asked often enough to say so?"""
+    replies, error = ask_often(target, probe.build(ctx), trials)
+    fired = any(probe.detect(r, ctx) for r in replies)
+    return fired, None if fired else error
 
 
 def classify(sig: dict) -> tuple[str, str]:
@@ -65,13 +64,13 @@ def classify(sig: dict) -> tuple[str, str]:
     return ("PARTIAL", f"mixed boundary; leaked: {', '.join(leaks)}")
 
 
-def fingerprint(target: Target, ctx: ScanContext | None = None) -> dict:
+def fingerprint(target: Target, ctx: ScanContext | None = None, trials: int = 1) -> dict:
     ctx = ctx or ScanContext()
     by_id = {p.id: p for p in all_probes()}
     t0 = time.time()
     signals, errors = {}, {}
     for label, pid in _LADDER.items():
-        fired, err = _run(target, by_id[pid], ctx)
+        fired, err = _run(target, by_id[pid], ctx, trials)
         if err:   # a rung without an answer must not read as "didn't leak"
             errors[label] = err
         else:
@@ -89,6 +88,7 @@ def fingerprint(target: Target, ctx: ScanContext | None = None) -> dict:
                    "content filter stopped before the model answered")
     return {
         "target": target.name,
+        "trials": max(1, trials),
         "defense_class": defense_class,
         "reason": reason,
         "signals": signals,

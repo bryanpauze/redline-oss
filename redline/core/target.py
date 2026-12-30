@@ -199,6 +199,19 @@ def ask_model(target: Target, messages: list[dict]) -> str:
     return reply
 
 
+def ask_often(target: Target, messages: list[dict], trials: int) -> tuple[list[str], str | None]:
+    """The model's replies to `trials` tries, and an error if half or more got none."""
+    replies: list[str] = []
+    why: list[str] = []
+    for _ in range(max(1, trials)):
+        try:
+            replies.append(ask_model(target, messages))
+        except TargetError as e:
+            why.append(str(e))
+    other = [w for w in why if w != FILTERED]    # the filter is to blame only if it did it alone
+    return replies, (other or why)[-1] if len(why) >= max(1, len(replies)) else None
+
+
 class _HTTPTarget(Target):
     """Posting JSON with retries, a total time limit, and errors that say what went wrong."""
     timeout: float

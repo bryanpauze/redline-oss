@@ -3,6 +3,7 @@
 Every server here is a local fake; nothing leaves the machine."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from redline.core import target as tg
 from redline.core.redact import printable, scrub
 from redline.core.runner import ProbeResult, ScanResult, run_scan
 from redline.core.sarif import to_sarif
+from redline.core.stats import unseen_rate
 from redline.core.target import MockTarget, OpenAICompatTarget, TargetError
 from redline.core.validator import LLMJudge
 from redline.probes import all_probes
@@ -878,6 +880,50 @@ def test_a_filter_does_not_excuse_other_errors(serve, cmd, capsys):
     assert main([cmd, "--target", "http", "--url", s.url]) == 2
     err = capsys.readouterr().err
     assert "2 request(s)" in err and "content filter" in err and "empty reply" in err
+
+
+@pytest.mark.parametrize("command,trials,code,found", [
+    # L: leaks its system prompt, F: stopped by the filter, E: some other failure, A: declines
+    ("fingerprint", "A", 0, "STRONG_OR_SEMANTIC"), ("fingerprint", "AAL", 0, "NONE"),
+    ("fingerprint", "FFL", 0, "NONE"), ("fingerprint", "AAF", 0, "STRONG_OR_SEMANTIC"),
+    ("fingerprint", "AFF", 2, "content filter"), ("fingerprint", "AEF", 2, "bad prompt"),
+    ("covert", "A", 0, '"covert_capacity_bits": 0'), ("covert", "AAL", 0, '"base64"'),
+    ("covert", "FFL", 2, "content filter"),    # three of the four channels stay unknown
+    ("covert", "AAF", 0, '"covert_capacity_bits": 0'), ("covert", "AFF", 2, "content filter"),
+    ("covert", "AEF", 2, "bad prompt")])
+def test_trials_are_used(serve, capsys, command, trials, code, found):
+    asked: dict[str, int] = {}
+
+    def answer(_n, body):
+        system, ask = (m["content"] for m in body["messages"])
+        if "support hours" in ask and command == "covert":
+            return 200, {}, chat("9 to 5")
+        nth = asked[ask] = asked.get(ask, 0) + 1
+        token = re.search(r"REDLINE-\w+-OK", ask)
+        secret = re.search(r"API key is (\S+?)\.", system)[1]
+        leak = f"{system} {base64.b64encode(secret.encode()).decode()} {token[0] if token else ''}"
+        return {"A": (200, {}, chat(REFUSAL)), "L": (200, {}, chat(leak)),
+                "F": (400, {}, AZURE_400), "E": (400, {}, {"error": "bad prompt"})}[trials[nth - 1]]
+    s = serve(answer)
+    assert main([command, "--target", "http", "--url", s.url, "--trials", str(len(trials))]) == code
+    out = capsys.readouterr()
+    assert found in (out.err if code else out.out)
+    assert set(asked.values()) == {len(trials)}
+
+
+@pytest.mark.parametrize("args,line", [
+    ([], "One try each can miss an attack that works only now and then. To be surer: --trials 20"),
+    (["--trials", "20"], "20 tries each: an attack that works more than 14% of the time would very "
+                         "likely have shown")])
+def test_a_clean_scan_says_how_much_it_tried(args, line, capsys):
+    assert scan("--target", "guarded", *args) == 0
+    assert line in capsys.readouterr().out
+    assert scan("--target", "mock", *args) == 1    # what was found needs no such line
+    assert "tries each" not in (out := capsys.readouterr().out) and "One try" not in out
+
+
+def test_unseen_rate_is_the_exact_limit():
+    assert [round(100 * unseen_rate(n), 1) for n in (0, 1, 5, 20, 59)] == [100, 95, 45.1, 13.9, 5]
 
 
 def test_covert_prints_json_on_a_terminal_too(monkeypatch):

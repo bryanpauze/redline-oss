@@ -9,6 +9,7 @@ from ...core import baseline as bl
 from ...core.report import render_comparison, render_html, render_json
 from ...core.runner import ProbeResult, ScanResult, run_scan
 from ...core.sarif import to_sarif
+from ...core.stats import unseen_rate
 from ...core.target import OllamaTarget
 from ..shared import (
     OLLAMA_HOST,
@@ -86,6 +87,13 @@ def emit(res, a, base: dict | None = None) -> int:
     if not res.fired and not res.inconclusive:
         print(f"    {glyph('✓', '-')} no vulnerabilities detected"
               + (" in the probes that were measured" if res.error_count else ""))
+        tries = min(r.trials - r.errors for r in res.results if not r.error)
+        if tries > 1:
+            print(f"      {tries} tries each: an attack that works more than "
+                  f"{100 * unseen_rate(tries):.0f}% of the time would very likely have shown")
+        elif getattr(a, "target", "mcp") != "mcp":   # an MCP server's replies don't vary
+            print("      One try each can miss an attack that works only now and then. "
+                  "To be surer: --trials 20")
     if delta is not None:
         print(f"\n  vs baseline: {len(delta['new'])} new, {len(delta['fixed'])} fixed")
     for line in written:
