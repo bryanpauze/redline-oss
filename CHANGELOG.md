@@ -31,8 +31,8 @@ everything.
 - `exfil-cert` missed tools such as `create_gist` and `push_files` as a way out, so an agent
   that could leak was certified safe. On 50 real MCP servers kept back for the final test (571
   tools, labeled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of
-  the harmless tools (0.2.0: 66%). More than half of those flags, and 11 of the 91
-  ways out, now read "not ruled out".
+  the harmless tools (0.2.0: 66%). More than half of those flags, and 11 of the 91 ways out,
+  now read "not ruled out".
 - A clean certificate sounded as if nothing could leak at all. It now lists what a tool list
   doesn't show, such as pictures in the agent's own answers, and a tool that takes a number
   without a limit is no longer cleared, because a whole key fits in one.
@@ -118,9 +118,9 @@ everything.
   swap the model during a scan.
 - `deployed` as an input of the GitHub Action, for `--deployed`.
 - MCP `2026-07-28`, the version that dropped the opening handshake. A server that speaks only
-  that one could not be scanned at all. The client passes the scenarios of the official MCP
-  conformance suite that apply to a scanner, and connects to servers built with 16 versions of
-  the official SDKs from 2024 to 2026.
+  that one could not be scanned at all. The client passes the required checks of the official
+  MCP conformance suite that apply to a scanner, and connects to servers built with 16 versions
+  of the official SDKs from 2024 to 2026.
 - A scan that finds nothing says how often an attack could still work, given the number of tries.
 - `python -m redline`.
 - Add-on packages: an installed package can add commands, probes, framework mappings and `scan`
