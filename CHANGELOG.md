@@ -9,7 +9,8 @@ everything.
 ### Changed (check your CI)
 - Exit code 1 now means findings and nothing else. Usage mistakes, unreadable files,
   connection failures and crashes all exit 2 with one line on stderr. A command stopped by a
-  signal exits 128 plus the signal number (130 for Ctrl-C) and still writes partial results.
+  signal exits 128 plus the signal number (130 for Ctrl-C), and `scan` and `benchmark` still
+  write the results they have.
 - A probe that got no usable answer is reported as not measured. If any probe was not measured
   and nothing was found, `scan` exits 2; `--fail-on none` accepts a partial scan.
 - `--judge` no longer removes findings. One the judge disagrees with is marked as disputed and
@@ -41,11 +42,12 @@ everything.
 
 ### Fixed: other
 - Requests that hit a rate limit or a server error are retried, honouring `Retry-After`, and
-  every request has a total time limit. After five connection failures in a row the scan stops.
+  have a total time limit (the Claude target keeps its SDK's own limits). After five connection
+  failures in a row the scan stops.
 - A prompt blocked by the provider's own content filter counts as refused, and the report says
   how many were.
-- `--url` and `--host` work for every target, error messages carry the server's own text, and
-  models that reject a temperature are asked without one.
+- `--url` and `--host` are honoured by every model target, error messages carry the server's own
+  text, and models that reject a temperature are asked without one.
 - A long reply could keep a check busy for many seconds. Reply checks now take linear time.
 - MCP servers that send their own requests while answering no longer confuse the client, and
   their child processes are always stopped.
@@ -60,8 +62,8 @@ everything.
   published.
 
 ### Added
-- `schema_version`, `redline_version`, `grade_note` and counts of partial, disputed and blocked
-  probes in the JSON report.
+- `schema_version`, `redline_version`, `grade_note`, `partial`, and counts of measured, skipped,
+  disputed and provider-blocked probes in the JSON report.
 - `python -m redline`.
 - Tests on Python 3.14 and macOS.
 

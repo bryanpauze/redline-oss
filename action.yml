@@ -52,7 +52,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: 0 clean / 1 findings (per fail-on) / 2 inconclusive
+    description: 0 clean / 1 findings (per fail-on) / 2 no answer (incomplete scan, bad input or a failed target)
     value: ${{ steps.scan.outputs.exit-code }}
 
 runs:

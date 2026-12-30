@@ -57,13 +57,13 @@ redline scan --target groq --model openai/gpt-oss-120b            # GROQ_API_KEY
 redline scan --target completion --url http://localhost:8080/completion --template chatml
 ```
 
-The named stacks are `vllm`, `llamacpp`, `tgi`, `lmstudio`, `together`, `groq`, `openrouter`, `fireworks`, and `deepinfra`. API keys come from the environment so they stay out of your shell history.
+The named stacks are `vllm`, `llamacpp`, `tgi`, `lmstudio`, `together`, `groq`, `openrouter`, `fireworks`, and `deepinfra`. API keys come from the environment so they stay out of your shell history. The key is sent to whatever address `--url` or `--host` names.
 
 One rule drives the design: Redline never turns "I couldn't check" into "it's fine".
 
 - An empty reply, an error page or a dropped connection is a probe that was not measured, not a pass. Rate limits and server errors are retried first.
 - If half or more of the probes were not measured, there is no grade: Redline prints `?` and exits 2.
-- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. Use `--fail-on none` to accept a partial scan.
+- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. Use `--fail-on none` to accept a partial scan. MCP checks that Redline skips because no tool is safe to call are listed, but don't fail the scan.
 - `--judge` can only lower confidence. If the judge disagrees with a finding, the finding is marked as disputed and still counts. A judge that fails has no say.
 
 Exit codes, the same for every command:
@@ -73,7 +73,7 @@ Exit codes, the same for every command:
 | 0 | clean |
 | 1 | findings (per `--fail-on`), or a certificate that found a path |
 | 2 | no answer: a scan that could not measure everything, bad input, or a target that failed |
-| 128 + n | stopped by a signal, for example 130 for Ctrl-C and 143 for a cancelled CI job. Partial results are still written |
+| 128 + n | stopped by a signal, for example 130 for Ctrl-C and 143 for a cancelled CI job. `scan` and `benchmark` still write the results they have |
 
 Scripts can rely on the exit codes, the JSON report's field names, and SARIF. The text printed to the terminal can change in any release.
 
@@ -155,6 +155,8 @@ jobs:
         with:
           sarif_file: redline.sarif
 ```
+
+No SARIF is written when a scan has no grade, because an empty file would close your open alerts. After a partial scan, GitHub may close the alerts of probes that were not measured until the next full scan.
 
 ## More in Redline Enterprise
 
