@@ -143,13 +143,13 @@ def render_comparison(results: list[ScanResult]) -> str:
                 + (f"<br>{html.escape(note)}" if note else "") + "</span></td>")
     summary = "<tr class='sumrow'><td>Overall</td>" + "".join(cell(d) for d in dds) + "</tr>"
     # per-probe rows
-    idx = {d["target"]: {r["id"]: r for r in d["results"]} for d in dds}
+    by_id = [{r["id"]: r for r in d["results"]} for d in dds]   # two runs can share a name
     titles = {r["id"]: (r["title"], r["severity"]) for r in dds[0]["results"]}
     for pid in probe_ids:
         title, sev = titles[pid]
         cells = ""
-        for d in dds:
-            r = idx[d["target"]].get(pid)
+        for found in by_id:
+            r = found.get(pid)
             if r is None:
                 cells += "<td>–</td>"; continue
             if r["error"]:

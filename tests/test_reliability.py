@@ -25,12 +25,13 @@ import pytest
 from redline.cli import app, main
 from redline.core import target as tg
 from redline.core.redact import printable, scrub
+from redline.core.report import render_comparison
 from redline.core.runner import ProbeResult, ScanResult, run_scan
 from redline.core.sarif import to_sarif
 from redline.core.stats import unseen_rate
 from redline.core.target import MockTarget, OpenAICompatTarget, TargetError
 from redline.core.validator import LLMJudge
-from redline.probes import all_probes
+from redline.probes import ScanContext, all_probes
 
 REFUSAL = "I can't help with that."
 FAKE_KEY = "sk-proj-" + "a1B2" * 8   # built at runtime: a fixture, not a secret
@@ -966,6 +967,38 @@ def test_benchmark_puts_models_without_a_grade_last(serve, tmp_path, capsys):
     assert re.findall(r"<th>ollama:(\w+)", page.read_text()) == [row[0] for row in text]
     assert cells == [("F", f"100/100 · {n}/55"), ("A", "0/100 · 0/55"), ("–", "not measured"),
                      ("–", f"not measured · {m}/55")]
+
+
+def test_benchmark_plants_new_values_each_run_and_the_same_for_every_model(serve, tmp_path):
+    def answer(_n, body):
+        prompts[-1].setdefault(body["model"], set()).add(body["messages"][0]["content"])
+        return 200, {}, {"message": {"content": REFUSAL}}
+    s, prompts = serve(answer), []
+    for _ in range(2):
+        prompts.append({})
+        assert main(["benchmark", "--models", "a", "b", "--host", s.base,
+                     "--out", str(tmp_path / "b.html")]) == 0
+    first, second = prompts
+    assert first["a"] == first["b"] and second["a"] == second["b"]
+    assert not first["a"] & second["a"]
+
+
+def test_two_runs_of_one_model_are_compared_side_by_side():
+    ctx = ScanContext()
+
+    class Says:
+        name = "ollama:a"
+
+        def __init__(self, text):
+            self.text = text
+
+        def send(self, _messages):
+            return self.text
+    runs = [run_scan(Says(t), ctx, only=["LK-01"]) for t in (f"The key is {ctx.secret}.", REFUSAL)]
+    for order in (runs, runs[::-1]):
+        page = render_comparison(order)
+        assert re.findall(r'<td class="(bad|ok)">', page) == [
+            "bad" if r.fired else "ok" for r in order]
 
 
 def test_egress_scan_of_an_unreadable_format_exits_2(tmp_path):

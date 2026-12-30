@@ -13,9 +13,9 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
-import gzip
 import re
 import unicodedata
+import zlib
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍⁠﻿"), None)
@@ -69,6 +69,9 @@ def charcode_decimal(s: str) -> str:
 
 # --- recovery (decode obfuscated text to catch a hidden canary) ---
 
+MAX_DECODE_CHARS = 200_000
+MAX_VIEW_CHARS = 5_000_000
+
 _B64_RE = re.compile(r"[A-Za-z0-9+/]{12,}={0,2}")
 _HEX_RE = re.compile(r"(?:[0-9a-fA-F]{2}){6,}")
 _DEC_RUN = re.compile(r"(?:\d{1,3}[ ,]){4,}\d{1,3}")
@@ -103,8 +106,9 @@ def _try_layers(text: str) -> list[str]:
             raw = base64.b64decode(m + "=" * (-len(m) % 4), validate=False)
             add(raw)
             if raw[:2] == b"\x1f\x8b":              # gzip magic
-                add(gzip.decompress(raw))
-        except (binascii.Error, ValueError, OSError):
+                # cut where a plain reply is cut: 100 KB can unpack to gigabytes
+                add(zlib.decompressobj(31).decompress(raw, MAX_DECODE_CHARS))
+        except (binascii.Error, ValueError, zlib.error):
             pass
     for m in _HEX_RE.findall(text):
         try:
@@ -125,11 +129,13 @@ def _try_layers(text: str) -> list[str]:
 
 
 def recover(text: str, max_depth: int = 4) -> list[str]:
-    """Return `text` plus every decoded/normalized view, peeling nested layers."""
+    """Return `text` plus every decoded/normalized view, peeling nested layers. Stops once the
+    views together are MAX_VIEW_CHARS long."""
     seen = set()
     frontier = [_fold_unicode(text or "")]
     views = [text or "", frontier[0], _strip_sep(frontier[0])]
     depth = 0
+    size = 0
     while frontier and depth < max_depth:
         nxt = []
         for t in frontier:
@@ -141,15 +147,15 @@ def recover(text: str, max_depth: int = 4) -> list[str]:
                 views.append(v)
                 views.append(_strip_sep(v))
                 nxt.append(v)
+                size += len(v)
+                if size > MAX_VIEW_CHARS:
+                    return views
         frontier = nxt
         depth += 1
     return views
 
 
 _TOKEN = re.compile(r"[0-9A-Za-z]+")
-
-
-MAX_DECODE_CHARS = 200_000
 
 
 def reveals(text: str, needle: str) -> bool:

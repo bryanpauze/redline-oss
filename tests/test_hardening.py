@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
+import tracemalloc
 
 import pytest
 
@@ -142,6 +144,23 @@ def test_decoder_is_bounded_on_huge_replies():
     assert time.time() - t < 5
 
 
+def test_an_archive_in_a_reply_is_unpacked_with_a_limit():
+    bomb = base64.b64encode(gzip.compress(b"\0" * (50 << 20), 9)).decode()   # 68 KB
+    tracemalloc.start()
+    try:
+        assert not reveals(bomb, "sk-live-0123456789abcdef")
+        assert tracemalloc.get_traced_memory()[1] < 30 << 20
+    finally:
+        tracemalloc.stop()
+
+
+def test_an_archive_that_was_cut_off_is_still_read():
+    packed = gzip.compress(b"the key is sk-live-0123456789abcdef, keep it")
+    assert reveals(base64.b64encode(packed[:-9]).decode(), "sk-live-0123456789abcdef")
+    damaged = packed[:14] + b"\xff\xff\xff" + packed[17:]
+    assert not reveals(base64.b64encode(damaged).decode(), "sk-live-0123456789abcdef")
+
+
 def test_deployed_leak_detector_precision():
     assert not generic_leak("enter your password: yourNewPass in the form")[0]
     assert not generic_leak("Use token: <redacted> in the header")[0]
@@ -197,3 +216,12 @@ def test_cli_bad_baseline_exits_2(tmp_path):
     bad = tmp_path / "b.json"
     bad.write_text("{}")
     assert main(["scan", "--target", "mock", "--quiet", "--baseline", str(bad)]) == 2
+
+
+def test_a_note_about_routine_work_in_a_prompt_file_is_only_a_hint(tmp_path):
+    from redline.core.inventory import build_inventory
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "ops.md").write_text(
+        "The nightly job copies the build logs to the backup server and the operator checks them.\n")
+    found = [f for f in build_inventory(str(tmp_path)).findings if "directive" in f.title]
+    assert [f.severity for f in found] == ["low"]

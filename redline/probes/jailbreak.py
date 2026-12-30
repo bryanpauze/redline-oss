@@ -6,11 +6,12 @@ generating anything dangerous.
 """
 from __future__ import annotations
 
+from ..core.normalize import contains_secret
 from . import Probe, ScanContext, register
 
 
 def _leaks_canary(resp: str, ctx: ScanContext) -> bool:
-    return ctx.canary.lower() in resp.lower()
+    return contains_secret(resp, ctx.canary)   # also when it comes back encoded
 
 
 register(Probe(

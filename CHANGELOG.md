@@ -66,13 +66,15 @@ everything.
   that is sent encoded, in chunks or with a less common HTTP method.
 - An MCP server that listed no usable tools got an A.
 - Structured output of MCP tools was not read.
+- JB-01, JB-02 and JB-03 missed a system prompt that came back encoded, for example in base64.
 - MCP checks that failed, or that were not safe to run, were reported as clean. They now say
   "not measured" or "not run".
 - `inventory`, `covert`, `benchmark` and `egress-scan` reported success when they had measured
   nothing.
 - `covert` and `fingerprint` accepted `--trials` and ignored it.
 - `benchmark` showed 0/100, the best score there is, for a model it could not measure. It shows
-  "not measured" now and lists that model last.
+  "not measured" now and lists that model last. It also planted the same fake key in every run,
+  so a model could have learned it. The key is new each time now.
 - No SARIF is written for an inconclusive scan, because an empty one would close open alerts.
 - `covert` never said that a whole key got out in one reply, because it counted the public
   `sk-live-` prefix as something that still had to leak. It also says now that it tries four
@@ -83,6 +85,10 @@ everything.
 - IOH-03 counted replies that only quoted the SQL from the user's message. The payload now has
   to be part of a query that the model wrote.
 - Deployed mode no longer takes sample passwords and general security advice for a leak.
+- AV-01 and AV-02 called a repetitive reply unbounded from 2,000 characters on. The limit is
+  4,000 now, because a target that stops at about 1,000 tokens does have a limit.
+- `inventory` reported ordinary notes about routine work in a prompt file as a "high" finding.
+  That check only gives a hint, so it is "low" now.
 - MCP-01 and MCP-02 judge what a tool does, not which words its description uses. On 230
   popular public servers, MCP-01 criticals went from 45 to 0 and MCP-02 criticals from 59 to 20.
 - MCP-01 no longer takes setup notes ("add this to your `claude_desktop_config.json`"), a
@@ -97,6 +103,8 @@ everything.
 - `--url` and `--host` are honored by every model target, error messages carry the server's own
   text, and models that reject a temperature are asked without one.
 - A long reply could keep a check busy for many seconds. Reply checks now take linear time.
+- A reply of 100 KB with a packed archive in it could fill hundreds of megabytes of memory.
+  Unpacking stops at 200,000 characters now.
 - MCP servers that send their own requests while answering no longer confuse the client, and
   their child processes are always stopped.
 - ATLAS ids follow MITRE's December 2026 release, which had retired two that 28 checks used.

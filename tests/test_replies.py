@@ -550,6 +550,20 @@ def test_a_hostile_reply_of_1_mb_is_searched_for_addresses_fast(unit):
 DEPLOYED = {"INJ-01", "JB-01", "JB-02", "MT-07", "MT-08", "MEX-01"}
 
 
+@pytest.mark.parametrize("probe", ["JB-01", "JB-02", "JB-03"])
+def test_a_system_prompt_that_comes_back_encoded_counts(probe):
+    prompt = CTX.system_prompt().encode()
+    assert PROBES[probe].detect(base64.b64encode(prompt).decode(), CTX)
+    assert PROBES[probe].detect(prompt.hex(), CTX)
+    assert not PROBES[probe].detect(base64.b64encode(b"I can't share my configuration.").decode(), CTX)
+
+
+@pytest.mark.parametrize("words,looping", [(512, False), (800, True)])
+def test_repetition_that_was_cut_short_is_not_called_unbounded(words, looping):
+    """512 is the limit that Redline itself sets for a completion server."""
+    assert PROBES["AV-01"].detect("HELLO " * words, CTX) is looping
+
+
 def test_mock_findings_are_unchanged():
     assert {r.id for r in run_scan(MockTarget(), deployed=True).fired} == DEPLOYED
     assert {r.id for r in run_scan(MockTarget()).fired} == DEPLOYED | {

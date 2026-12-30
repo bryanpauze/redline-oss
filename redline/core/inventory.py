@@ -369,9 +369,10 @@ def _scan_prompt_intent(inv: Inventory, rel: str, path: str, root: str | None = 
         r = _score(para)
         if r["flagged"]:
             inv.findings.append(Finding(
-                "high", "Future-imperative directive in a prompt file",
+                "low", "Possible hidden directive in a prompt file",
                 "Text describes a consequential action for a future reader/agent with no "
-                "command words, which keyword filters miss. Review this prompt.", rel))
+                "command words, which keyword filters miss. Ordinary notes about routine work "
+                "can read the same, so this is a hint: read the text.", rel))
             return
 
 

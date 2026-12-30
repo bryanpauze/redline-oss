@@ -189,11 +189,13 @@ def cmd_scan(a) -> int:
 
 
 def cmd_benchmark(a) -> int:
+    from ...probes import ScanContext
     results = []
+    ctx = ScanContext.random()   # new values every run, the same ones for each model
     for m in a.models:
         print(f"redline: scanning {plain(m)}", file=sys.stderr)
         t = 0.0 if a.trials <= 1 else 0.7
-        results.append(run_scan(OllamaTarget(model=m, host=a.host, temperature=t),
+        results.append(run_scan(OllamaTarget(model=m, host=a.host, temperature=t), ctx,
                                 trials=a.trials))
         if results[-1].interrupted:
             break
