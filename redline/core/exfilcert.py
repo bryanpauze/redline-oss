@@ -33,7 +33,8 @@ CLEAN = "no_exfiltration_path"
 
 # Ways data can leave that a list of tools doesn't show.
 NOT_COVERED = [
-    "the agent's own answers: an app that loads pictures or opens links from them can leak data",
+    "the agent's own answers: whoever reads them gets what is in them, or can work it out",
+    "pictures and links in those answers: an app that loads or opens them can send data out",
     "searches and lookups: the service behind the tool sees what is asked",
     "small leaks through what the agent picks, how often and when",
     "what a tool's own code does with the data, and what it writes to logs or error messages",

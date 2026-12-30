@@ -60,7 +60,7 @@ def test_deployed_report_never_holds_the_encoded_secret():
 
 
 def test_credential_patterns_are_fast_on_hostile_text():
-    t0 = time.time()
+    t0 = time.process_time()
     for unit in ("password=", "sk-", "eyJ", "a://b:", "-----BEGIN " + "PRIVATE KEY-----", "api_key_"):
         find_credential(unit * (100_000 // len(unit)))
-    assert time.time() - t0 < 5
+    assert time.process_time() - t0 < 5

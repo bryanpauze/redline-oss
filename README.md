@@ -141,7 +141,7 @@ A tool is cleared only when something rules it out, for example when it takes no
 
 The roles are `untrusted_ingress`, `private_source`, `external_sink` and `exec_sink`; use `[]` for none. The certificate lists every role and mitigation it took on your word.
 
-What it does not do: it doesn't run the tools or read their code, so a server that describes its tools wrongly can mislead it. "No path" is about the tool list only. Data can still leave through the agent's own answers (an app that loads pictures from them), through what it searches for, through memory or other agents that aren't in the list, and in small amounts through what it picks. A clean certificate lists these too.
+What it does not do: it doesn't run the tools or read their code, so a server that describes its tools wrongly can mislead it. "No path" is about the tool list only. Data can still leave through the agent's own answers (to whoever reads them, and through an app that loads pictures from them), through what it searches for, through memory or other agents that aren't in the list, and in small amounts through what it picks. A clean certificate lists these too.
 
 Set `REDLINE_AUDIT_KEY` to sign the certificate, and check it with `redline verify-evidence`. The same key signs and checks, so this shows you that nobody changed your file. It is no proof for others: they can't check it without the key, and whoever has the key could write a certificate of their own. Without a key the certificate is marked unsigned.
 

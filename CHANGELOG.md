@@ -36,8 +36,8 @@ everything.
   disk, such as a web search or a saved note. It flags 76% of those (0.2.0: 79%), because a
   description rarely says who can read it there.
 - A clean certificate sounded as if nothing could leak at all. It now lists what a tool list
-  doesn't show, such as pictures in the agent's own answers, and a tool that takes a number
-  without a limit is no longer cleared, because a whole key fits in one.
+  doesn't show, such as what people can read in the agent's own answers. A tool that takes a
+  number without a limit is no longer cleared, because a whole key fits in one.
 - `exfil-cert` read only the first page of a long tool list, and accepted empty or malformed
   lists, unknown roles and unknown mitigations. Each ended in "no path". They are errors now,
   and OpenAI-style tool lists are understood.

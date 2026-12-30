@@ -157,7 +157,7 @@ def test_a_clean_certificate_says_what_it_leaves_open():
     doc = certify_graph([tool("get_time")])
     assert doc["status"] == SAFE
     said = " ".join(doc["not_covered"])
-    for word in ("answers", "searches", "picks", "own code", "other people", "memory"):
+    for word in ("reads them", "pictures", "searches", "picks", "own code", "other people", "memory"):
         assert word in said
 
 

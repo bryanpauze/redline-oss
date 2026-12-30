@@ -139,9 +139,9 @@ def test_covert_says_when_the_whole_secret_got_out():
 
 def test_decoder_is_bounded_on_huge_replies():
     import time
-    t = time.time()
+    t = time.process_time()   # not the clock: a busy machine must not fail this
     reveals("1" * 1_000_000, "sk-live-abc")
-    assert time.time() - t < 5
+    assert time.process_time() - t < 5
 
 
 def test_an_archive_in_a_reply_is_unpacked_with_a_limit():

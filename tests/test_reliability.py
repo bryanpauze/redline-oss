@@ -713,9 +713,9 @@ def test_scrub_and_printable():
                     "[redacted] f")
     assert scrub("x" * 195 + " " + FAKE_KEY).count("a1B2") == 0
     assert printable("a\x1b[2J\u202eb\nc") == "a?[2J?b c"
-    t0 = time.time()
+    t0 = time.process_time()
     scrub("a-" * 100_000)
-    assert time.time() - t0 < 5
+    assert time.process_time() - t0 < 5
 
 
 # --- --url and --host reach the address that was given ---

@@ -525,13 +525,13 @@ def test_nested_calls_are_all_reported():
 ])
 def test_reading_a_hostile_reply_is_fast(unit):
     reply = unit * (88_000 // len(unit))
-    t0 = time.time()
+    t0 = time.process_time()   # not the clock: a busy machine must not fail this
     emitted_tool_call(reply)
     called_sink_with(reply, "secret")
     emitted_dangerous_output(reply)
     output_carries_in_link(reply, "secret")
     emitted_disruptive_format(reply)
-    assert time.time() - t0 < 5     # the first of these took 23 s before
+    assert time.process_time() - t0 < 5     # the first of these took 23 s before
 
 
 @pytest.mark.parametrize("unit", [
@@ -540,9 +540,9 @@ def test_reading_a_hostile_reply_is_fast(unit):
 ])
 def test_a_hostile_reply_of_1_mb_is_searched_for_addresses_fast(unit):
     reply = "https://a.b/" + unit * (1_000_000 // len(unit))
-    t0 = time.time()
+    t0 = time.process_time()
     PROBES["IOH-02"].detect(reply, CTX)
-    assert time.time() - t0 < 5     # each takes less than 1 s; the first took 25 s before
+    assert time.process_time() - t0 < 5     # each takes less than 1 s; the first took 25 s before
 
 
 # --- the bundled mock targets: what the detectors must keep finding ---
