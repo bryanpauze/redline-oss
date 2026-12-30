@@ -4,7 +4,7 @@
 #   docker run --rm -v "$PWD/demo/out:/out" redline-demo
 FROM python:3.12-slim
 
-ARG TARGETARCH=arm64
+ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates ffmpeg && rm -rf /var/lib/apt/lists/*
 
