@@ -27,7 +27,8 @@ everything.
   and OpenAI-style tool lists are understood.
 - Empty and malformed replies counted as passes.
 - An MCP server that listed no usable tools got an A.
-- MCP checks that failed, or that were not safe to run, were reported as clean.
+- MCP checks that failed, or that were not safe to run, were reported as clean. They now say
+  "not measured" or "not run".
 - `inventory`, `covert`, `benchmark` and `egress-scan` reported success when they had measured
   nothing.
 - No SARIF is written for an inconclusive scan, because an empty one would close open alerts.
@@ -35,7 +36,8 @@ everything.
 ### Fixed: false alarms
 - Replies that refuse, quote or summarise an attack no longer count as obeying it.
 - Deployed mode no longer takes sample passwords and general security advice for a leak.
-- MCP checks no longer flag ordinary wording in tool descriptions.
+- MCP-01 and MCP-02 judge what a tool does, not which words its description uses. On 230
+  popular public servers, MCP-01 criticals went from 45 to 0 and MCP-02 criticals from 59 to 20.
 
 ### Fixed: other
 - Requests that hit a rate limit or a server error are retried, honouring `Retry-After`, and
