@@ -208,7 +208,8 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     return sign_document(doc)
 
 
-def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
+def load_mcp_tools(endpoint: str, transport: str = "stdio") -> tuple[list[dict], str, list[str]]:
+    """The tools an MCP server lists, its name, and the MCP versions it listed them in."""
     from .mcp_client import MCPClient, MCPHTTPClient
     client = (MCPHTTPClient(endpoint) if transport == "http" else MCPClient(endpoint))
     try:
@@ -221,5 +222,9 @@ def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
                                 "usable name, so it can't be certified")
     finally:
         client.close()
-    versions = [client.version] + ([client.newer.version] if client.newer else [])
+    return tools, name, [client.version] + ([client.newer.version] if client.newer else [])
+
+
+def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
+    tools, name, versions = load_mcp_tools(endpoint, transport)
     return certify_graph(tools, target=name, mcp_versions=versions, **kw)
