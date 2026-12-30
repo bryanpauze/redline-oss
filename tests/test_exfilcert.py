@@ -141,3 +141,27 @@ def test_every_page_of_the_tool_list_is_read(tmp_path):
 def test_a_server_that_hides_tools_is_not_certified(tmp_path, mode):
     with pytest.raises(RuntimeError if mode == "loop" else ToolListError):
         certify_mcp(_server(tmp_path, mode))
+
+
+@pytest.mark.parametrize("t", [
+    tool("get_pull_request", "Get one pull request", owner="", repo="", number=NUM),
+    tool("convert_time", "Convert time between timezones", source_timezone="", time=""),
+    tool("list_aliases", "List all aliases.", cluster={
+        "anyOf": [{"type": "string"}, {"type": "null"}], "description": "Cluster name"}),
+    tool("read_multiple_files", "Read several files", paths={
+        "type": "array", "items": {"type": "string"}, "description": "Paths to read"}),
+    tool("semantic_docs", "Returns the documentation for a topic", topic=""),
+])
+def test_ordinary_lookups_are_not_flagged(t):
+    assert not way_out(t), t
+
+
+@pytest.mark.parametrize("t", [
+    tool("get_or_create_issue", "Get an issue, or create it", title=""),
+    tool("read_and_forward", "Read a message and forward it", id=""),
+    tool("get_report", "Emails the report to the team", name=""),
+    tool("convert_currency", "Converts and posts the result to a webhook", text=""),
+    tool("open_link", "Open", link=""),
+])
+def test_a_lookup_name_does_not_hide_a_side_effect(t):
+    assert way_out(t), t

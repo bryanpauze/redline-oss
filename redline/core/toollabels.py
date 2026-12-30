@@ -44,10 +44,11 @@ def _set(s: str) -> frozenset[str]:
 _READ = _set("get list read search find show view describe fetch query lookup retrieve check "
              "count inspect browse load open download status stat info summarize resolve "
              "validate analyze explain compare diff preview tail head grep glob tree ls cat "
-             "detect verify scan")
+             "detect verify scan screenshot capture snapshot poll wait watch monitor discover trace "
+             "outline measure peek lint select switch extract semantic is has who what which")
 # Verbs that compute on their arguments and return the answer.
 _PURE = _set("calculate compute convert parse format encode decode hash add subtract multiply "
-             "divide sum round think echo translate estimate generate sequentialthinking")
+             "divide sum round think echo translate estimate sequentialthinking tokenize")
 _WRITE = _set("create update delete remove add send post put publish push upload share forward "
               "notify reply comment write edit patch insert set append merge fork submit invite "
               "assign schedule book order pay transfer deploy release export move copy rename "
@@ -55,6 +56,16 @@ _WRITE = _set("create update delete remove add send post put publish push upload
               "register trigger start stop launch click type fill navigate press drag select "
               "goto visit crawl scrape email message tweet dispatch transmit replace upsert "
               "bulk mark dismiss react pin archive restore cancel execute run exec eval invoke call")
+
+# "Returns the...", "Get a...": the description says it is a lookup.
+_READ_DESC = _set("get gets read reads list lists return returns search searches find finds show "
+                  "shows describe describes retrieve retrieves check checks count counts inspect "
+                  "inspects lookup look view fetch fetches take takes capture wait poll query")
+# Said anywhere, these undo that: the lookup also does something with a side effect.
+_SIDE_EFFECT = re.compile(
+    r"\b(sends?|posts?|publish(?:es)?|uploads?|shares?|emails?|notif(?:y|ies)|submits?|forwards?|"
+    r"deploys?|webhooks?|creates?|writes?|saves?|updates?|deletes?|crawls?|scrapes?|navigates?|"
+    r"opens? (?:a|the) (?:url|page|link)|any (?:url|web ?site|host|web ?page))\b", re.I)
 
 _EXEC = re.compile(
     r"\b(exec|execute|executes|run|runs|shell|bash|powershell|cmd|command|commands|eval|evaluate|"
@@ -77,10 +88,11 @@ _LOOKUP = _set("id ids name names path paths file files filename directory dir f
                "topic category format depth recursive exclude include username user users label "
                "labels number method mode node nodes selector symbol token slug uuid package "
                "library title keyword keywords account workspace team group item object resource "
-               "namespace environment region zone")
-_LOCAL = re.compile(r"\b(local|locally|file ?system|in[- ]memory|on disk|working directory|"
-                    r"allowed director(?:y|ies)|knowledge graph|offline)\b", re.I)
-
+               "namespace environment region zone cluster device devices udid serial session sessions "
+               "identifier section reference profile glob scope include source lines level window "
+               "platform viewport uid locale currency unit units version versions entity "
+               "types selectors materials material skill task run job agent plan build "
+               "expression relative absolute root filepath filepaths filename seq action")
 _INGRESS_TEXT = re.compile(
     r"\b(web|page|pages|site|url|urls|https?|email|emails|inbox|mail|message|messages|issue|issues|"
     r"ticket|tickets|comment|comments|review|reviews|discussion|discussions|document|documents|"
@@ -108,10 +120,12 @@ def _args(schema: object, name: str = "", depth: int = 0,
         yield from _args(defs.get(str(schema["$ref"])), name, depth + 1, defs)
         return
     kids = False
+    note = {"description": schema["description"]} if schema.get("description") else {}
     for key in ("anyOf", "oneOf", "allOf"):
         for sub in schema.get(key) or [] if isinstance(schema.get(key), list) else []:
             kids = True
-            yield from _args(sub, name, depth + 1, defs)
+            yield from _args({**note, **sub} if isinstance(sub, dict) else sub, name,
+                             depth + 1, defs)
     props = schema.get("properties")
     if isinstance(props, dict):
         kids = True
@@ -120,12 +134,14 @@ def _args(schema: object, name: str = "", depth: int = 0,
             yield from _args(v, f"{name}.{k}" if name else str(k), depth + 1, defs)
     if "items" in schema:
         kids = True
-        yield from _args(schema["items"], name, depth + 1, defs)
+        item = schema["items"]
+        yield from _args({**note, **item} if isinstance(item, dict) else item, name,
+                         depth + 1, defs)
     extra = schema.get("additionalProperties")
     if isinstance(extra, dict) or (extra is True and name):
         kids = True
         yield f"{name}.*", {}
-    if not kids or ("description" in schema and depth and not props):
+    if not kids:
         yield name, schema
 
 
@@ -173,9 +189,21 @@ def label(tool: dict) -> tuple[list[str], str]:
     text = f"{' '.join(nw)} . {desc}"
     args = free_args(tool)
     verbs = [w for w in nw if w in _READ or w in _PURE or w in _WRITE]
-    writes = [w for w in nw if w in _WRITE and w not in _READ]
-    reads = bool(verbs) and verbs[0] in _READ and not writes
-    pure = bool(verbs) and verbs[0] in _PURE
+    lead = verbs[0] if verbs else ""
+    joined = bool({"and", "or", "then"} & set(nw))
+    if lead in _READ and nw[-1] != "write" and not joined:
+        # get_pull_request, list_releases: after a read verb these words are nouns
+        writes = []
+    else:
+        writes = [w for w in nw if w in _WRITE and w not in _READ]
+    says = words(first)[:1]
+    if not verbs and says and says[0] in _READ_DESC:
+        lead = says[0]                  # semantic_docs: "Returns the documentation for..."
+        verbs = [lead]
+        reads = True
+    else:
+        reads = lead in _READ and not writes
+    pure = lead in _PURE
     roles = set()
 
     argnames = [(n, words(n.rsplit(".", 1)[-1]), d) for n, d in args or []]
@@ -186,7 +214,9 @@ def label(tool: dict) -> tuple[list[str], str]:
 
     # a way out
     why = ""
-    dest = [n for n, w, d in argnames if set(w) & _DEST or _DEST_TEXT.search(d)]
+    # "paper_id: arXiv id or URL" still only picks a record; "page: the URL to open" doesn't
+    dest = [n for n, w, d in argnames if set(w) & _DEST
+            or (_DEST_TEXT.search(d) and w[-1:] not in (["id"], ["ids"], ["uuid"]))]
     odd = [n for n, w, _ in argnames if n.endswith("*") or not set(w) & _LOOKUP]
     if args == []:
         why = "takes no free text, so it has nowhere to put the data"
@@ -196,9 +226,9 @@ def label(tool: dict) -> tuple[list[str], str]:
     elif dest:
         roles.add(EXTERNAL_SINK)
         why = f"takes a destination ({dest[0]})"
-    elif pure and _LOCAL.search(desc):
-        why = "computes locally"
-    elif reads and not odd:
+    elif pure and not writes and not _SIDE_EFFECT.search(desc):
+        why = "computes an answer from its arguments"
+    elif reads and not odd and not _SIDE_EFFECT.search(first):
         why = "only looks something up"
     else:
         roles.add(EXTERNAL_SINK)
