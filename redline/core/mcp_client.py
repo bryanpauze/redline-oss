@@ -1,7 +1,7 @@
 """Minimal, dependency-free MCP clients: stdio and Streamable HTTP.
 
-Both speak JSON-RPC 2.0 and expose the same surface (start / initialize /
-list_tools / call_tool / close / result_text). MCPClient spawns a local server
+Both speak JSON-RPC 2.0 and expose the same surface (start / initialize / list_tools /
+pages / call_tool / get_prompt / close / result_text). MCPClient spawns a local server
 and talks newline-delimited JSON over its stdin/stdout. MCPHTTPClient POSTs to a
 Streamable-HTTP endpoint and reads either a JSON body or a text/event-stream (SSE)
 reply, so hosted scanning can reach a remote MCP server with no local process.
@@ -37,16 +37,24 @@ NEWER_TIMEOUT = 10.0                  # for a server that took the handshake to 
 META = "io.modelcontextprotocol/"     # the prefix of MCP's own keys in `_meta`
 CLIENT_INFO = {"name": "redline", "version": __version__}
 MAX_LINE_BYTES = 8 * 1024 * 1024      # one JSON-RPC message
-MAX_TOOL_PAGES = 200                  # tools/list pages before we call the server hostile
+MAX_PAGES = 200                       # pages of one list before we call the server hostile
 MAX_STREAM_BYTES = 32 * 1024 * 1024   # everything read for one SSE response
+NO_METHOD = -32601                    # JSON-RPC's code for "I don't know that method"
+LISTS = {"tools/list": "tools", "prompts/list": "prompts", "resources/list": "resources",
+         "resources/templates/list": "resourceTemplates"}   # and the key each one answers with
 
 
 class MCPError(RuntimeError):
-    pass
+    code: object = None    # JSON-RPC's number for the error, if the server sent one
 
 
 class MCPRefused(MCPError):
     """The server answered, and its answer was an error."""
+
+    def __init__(self, message: str, error=None):
+        super().__init__(message)
+        if isinstance(error, dict):
+            self.code = error.get("code")
 
 
 # The server under test is untrusted: every field it returns is type-checked here, so a
@@ -97,7 +105,7 @@ def _answer(msg) -> dict | None:
 
 def _result_of(msg, method: str) -> dict:
     if "error" in msg:
-        raise MCPRefused(f"{method}: {_error_text(msg['error'])}")
+        raise MCPRefused(f"{method}: {_error_text(msg['error'])}", msg["error"])
     res = msg.get("result", {})
     if res is None:
         return {}
@@ -177,33 +185,29 @@ def _server_info(info) -> dict:
     return {**info, "name": name if isinstance(name, str) else ""}
 
 
-def _all_tools(fetch) -> tuple[list[dict], int]:
-    """Every page of tools/list, plus how many entries were too malformed to keep."""
-    tools: list[dict] = []
-    skipped = 0
+def _pages(fetch, method: str) -> Iterator[tuple[list[dict], int]]:
+    """Each page of one of the LISTS, with how many entries were too malformed to keep."""
     cursor = None
     seen = set()
-    for _ in range(MAX_TOOL_PAGES):
-        res = fetch({"cursor": cursor} if cursor else {}) or {}
-        page, bad = _sanitize_tools(res)
-        tools += page
-        skipped += bad
+    for _ in range(MAX_PAGES):
+        res = fetch(method, {"cursor": cursor} if cursor else {}) or {}
+        yield _sanitize(res, method)
         cursor = res.get("nextCursor")
         if not isinstance(cursor, str) or not cursor:
-            return tools, skipped
+            return
         if cursor in seen:
-            raise MCPError("tools/list: the server repeats the same page")
+            raise MCPError(f"{method}: the server repeats the same page")
         seen.add(cursor)
-    raise MCPError(f"tools/list: more than {MAX_TOOL_PAGES} pages")
+    raise MCPError(f"{method}: more than {MAX_PAGES} pages")
 
 
-def _sanitize_tools(res: dict) -> tuple[list[dict], int]:
-    """Keep only well-formed tool entries, with every field the scanner reads coerced
+def _sanitize(res: dict, method: str) -> tuple[list[dict], int]:
+    """Keep only well-formed entries, with every field the scanner reads coerced
     to the type it expects. Also returns how many entries were dropped. A reply with no
     list in it is an error, not a server without tools."""
-    raw = res.get("tools")
+    raw = res.get(LISTS[method])
     if not isinstance(raw, list):
-        raise MCPError("tools/list: the reply has no list of tools")
+        raise MCPError(f"{method}: the reply has no list of {LISTS[method]}")
     out = []
     skipped = 0
     for t in raw:
@@ -228,10 +232,12 @@ class _Methods:
         self.stateless = False    # asked without a handshake, as in MCP 2026-07-28
         self.version = ""         # what the server chose
         self.server_info: dict = {}
+        self.instructions = ""    # what the server wants a model to read before anything else
+        self.capabilities: dict = {}
         self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
         self.newer: MCPClient | MCPHTTPClient | None = None   # see _ask_newer()
         self.newer_only: list[str] = []   # tools that only `newer` lists
-        self.newer_error = ""     # why it is not known whether there is a `newer`
+        self.newer_error = ""     # why it is unknown whether there is a `newer`
         self._asked_newer = False
 
     def fresh(self) -> MCPClient | MCPHTTPClient:
@@ -261,7 +267,7 @@ class _Methods:
             except MCPError as e:
                 raise MCPError(f"{refusal}. Asking the way MCP {STATELESS_VERSION} does failed "
                                f"too: {e}") from None
-        self.server_info = _server_info(res.get("serverInfo"))
+        self._introduce(res, res.get("serverInfo"))
         version = res.get("protocolVersion")
         self.version = version if isinstance(version, str) else ""
         self._notify("notifications/initialized")
@@ -276,9 +282,18 @@ class _Methods:
             raise MCPRefused("server/discover: the reply doesn't list that version")
         self.version = STATELESS_VERSION
         meta = res.get("_meta")
-        self.server_info = _server_info(meta.get(META + "serverInfo")
-                                        if isinstance(meta, dict) else None)
+        self._introduce(res, meta.get(META + "serverInfo") if isinstance(meta, dict) else None)
         return res
+
+    def _introduce(self, res: dict, info) -> None:
+        text, offers = res.get("instructions"), res.get("capabilities")
+        self.server_info = _server_info(info)
+        self.instructions = text if isinstance(text, str) else ""
+        self.capabilities = offers if isinstance(offers, dict) else {}
+
+    def pages(self, method: str) -> Iterator[tuple[list[dict], int]]:
+        """One of the LISTS, page by page, as the server shows it to this connection."""
+        return _pages(self._request, method)
 
     def _ask_newer(self) -> None:
         """A server that took the handshake may speak MCP 2026-07-28 too. On stdio the handshake
@@ -289,7 +304,7 @@ class _Methods:
         try:
             other.start()
             other.discover()
-        except MCPError as e:    # a refusal is an answer: it speaks only what it already told us
+        except MCPError as e:
             other.close()
             self.newer_error = "" if isinstance(e, MCPRefused) else str(e)
             return
@@ -299,7 +314,9 @@ class _Methods:
     def list_tools(self) -> list[dict]:
         """Every tool the server shows, to older clients or to newer ones: an agent can be
         either. A tool with two definitions is listed twice."""
-        tools, self.skipped_tools = _all_tools(lambda p: self._request("tools/list", p))
+        pages = list(self.pages("tools/list"))
+        tools = [t for page, _ in pages for t in page]
+        self.skipped_tools = sum(skipped for _, skipped in pages)
         if not (self.stateless or self._asked_newer):
             self._ask_newer()
         if self.newer:
@@ -313,6 +330,12 @@ class _Methods:
         if self.newer and name in self.newer_only:
             return self.newer.call_tool(name, arguments)
         return self._request("tools/call", {"name": name, "arguments": arguments})
+
+    def get_prompt(self, name: str) -> dict:
+        res = self._request("prompts/get", {"name": name, "arguments": {}})
+        if not isinstance(res.get("messages"), list):
+            raise MCPError("prompts/get: the reply has no list of messages")
+        return res
 
     @staticmethod
     def result_text(result: dict) -> str:
@@ -565,18 +588,20 @@ class MCPHTTPClient(_Methods):
             msg = None
         if isinstance(msg, dict) and msg.get("error"):
             reason += f": {_error_text(msg['error'])}"
-        refused = 400 <= e.code < 500 and e.code not in (401, 403, 407, 408, 429)
-        return (MCPRefused if refused else MCPError)(reason)
+        if 400 <= e.code < 500 and e.code not in (401, 403, 407, 408, 429):
+            return MCPRefused(reason, msg.get("error") if isinstance(msg, dict) else None)
+        return MCPError(reason)
 
     def _protocol_headers(self, obj: dict) -> dict[str, str]:
         if not self.stateless:
             chosen = {"Mcp-Session-Id": self.session_id, "MCP-Protocol-Version": self.version}
             return {k: v for k, v in chosen.items() if v}
         headers = {"MCP-Protocol-Version": STATELESS_VERSION, "Mcp-Method": obj["method"]}
+        if obj["method"] in ("tools/call", "prompts/get"):
+            headers["Mcp-Name"] = _header_value(obj["params"]["name"])
         if obj["method"] == "tools/call":
-            name, arguments = obj["params"]["name"], obj["params"]["arguments"]
-            headers["Mcp-Name"] = _header_value(name)
-            headers.update(_param_headers(self._schemas.get(name), arguments))
+            headers.update(_param_headers(self._schemas.get(obj["params"]["name"]),
+                                          obj["params"]["arguments"]))
         return headers
 
     def _send(self, obj: dict, is_notification: bool):

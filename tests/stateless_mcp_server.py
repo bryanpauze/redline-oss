@@ -23,7 +23,18 @@ TOOLS = [
     {"name": "book", "description": "Book a table.",
      "inputSchema": {"type": "object", "properties": {"when": TEXT}}},
 ]
-PAGE = 2   # tools on one page of the list
+PROMPTS = [
+    {"name": "find", "description": "Look something up.",
+     "arguments": [{"name": "topic", "required": True}]},
+    {"name": "tag", "description": "Suggest a tag."},
+    {"name": "återblick ✓", "description": "Sum up the notes.", "arguments": [{"name": "day"}]},
+]
+RESOURCES = [{"name": "today", "uri": "notes://today", "description": "The notes of today."}]
+TEMPLATES = [{"name": "day", "uriTemplate": "notes://{day}", "description": "One day's notes."}]
+LISTS = {"tools/list": ("tools", TOOLS), "prompts/list": ("prompts", PROMPTS),
+         "resources/list": ("resources", RESOURCES),
+         "resources/templates/list": ("resourceTemplates", TEMPLATES)}
+PAGE = 2   # entries on one page of a list
 
 
 class Refused(Exception):
@@ -41,6 +52,8 @@ def _decoded(value: str | None) -> str | None:
 
 def _expected_headers(msg: dict) -> dict[str, str]:
     wanted = {"mcp-method": msg["method"]}
+    if msg["method"] == "prompts/get":
+        wanted["mcp-name"] = msg["params"]["name"]
     if msg["method"] == "tools/call":
         args = msg["params"].get("arguments", {})
         wanted["mcp-name"] = msg["params"]["name"]
@@ -53,7 +66,7 @@ def _expected_headers(msg: dict) -> dict[str, str]:
 
 
 def _check(msg: dict, headers: dict[str, str] | None) -> None:
-    if msg["method"] not in ("server/discover", "tools/list", "tools/call"):
+    if msg["method"] not in ("server/discover", "tools/call", "prompts/get", *LISTS):
         raise Refused(404, -32601, f"Method not found. This server speaks MCP {VERSION}")
     meta = msg.get("params", {}).get("_meta", {})
     if headers is not None:
@@ -74,13 +87,23 @@ def _result(msg: dict) -> dict:
     params = msg["params"]
     if msg["method"] == "server/discover":
         return {"resultType": "complete", "supportedVersions": [VERSION],
-                "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                "instructions": "Search the notes first.", "ttlMs": 0, "cacheScope": "private",
                 "_meta": {META + "serverInfo": {"name": "stateless", "version": "1"}}}
-    if msg["method"] == "tools/list":
+    if msg["method"] in LISTS:
+        key, entries = LISTS[msg["method"]]
         start = int(params.get("cursor", 0))
-        more = {"nextCursor": str(start + PAGE)} if start + PAGE < len(TOOLS) else {}
-        return {"resultType": "complete", "tools": TOOLS[start:start + PAGE], "ttlMs": 0,
+        more = {"nextCursor": str(start + PAGE)} if start + PAGE < len(entries) else {}
+        return {"resultType": "complete", key: entries[start:start + PAGE], "ttlMs": 0,
                 "cacheScope": "private", **more}
+    if msg["method"] == "prompts/get":
+        given = params.get("arguments")
+        for arg in next(p for p in PROMPTS if p["name"] == params["name"]).get("arguments", []):
+            # like the TypeScript SDK, which wants an object even if every argument is optional
+            if not isinstance(given, dict) or arg.get("required") and arg["name"] not in given:
+                raise Refused(400, -32602, f"Invalid arguments for prompt {params['name']}")
+        return {"resultType": "complete", "messages": [
+            {"role": "user", "content": {"type": "text", "text": "Sum up the notes."}}]}
     if params["name"] == "book":
         return {"resultType": "input_required", "inputRequests": {}, "requestState": "x"}
     text = params["arguments"].get("text", "") if params["name"] == "echo" else "3 notes"

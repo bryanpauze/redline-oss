@@ -16,7 +16,7 @@ import pytest
 
 from redline.core import mcp_scan
 from redline.core.inventory import build_inventory
-from redline.core.mcp_client import MCPClient, MCPError, MCPHTTPClient
+from redline.core.mcp_client import MCPClient, MCPError, MCPHTTPClient, _Methods
 from redline.probes import ScanContext
 
 # A stdio MCP server whose replies are chosen per test via the MODE env var.
@@ -201,9 +201,13 @@ def test_sse_parses_a_response():
 
 # --- MCP-05 never invokes side-effecting tools ---
 
-class _FakeClient:
+class _FakeClient(_Methods):
     def __init__(self):
+        super().__init__()
         self.calls = []
+
+    def _rpc(self, method, params):
+        return {"tools": []}
 
     def call_tool(self, name, args):
         self.calls.append(name)
@@ -412,7 +416,8 @@ def test_server_without_tools_is_inconclusive_not_grade_a(odd, capsys):
 
 def test_unnamed_tools_are_reported(hostile):
     res = mcp_scan.scan_mcp(hostile, env={"MODE": ""}, timeout=10)
-    assert "2 tool(s)" in next(r for r in res.results if r.id == "MCP-00").error
+    assert next(r for r in res.results if r.id == "MCP-00").error == (
+        "2 tool(s) have no usable name and were not checked")
 
 
 def test_client_reports_the_real_version(odd):

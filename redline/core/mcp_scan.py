@@ -4,8 +4,9 @@ Produces the same ScanResult/ProbeResult shape as the chat scanner so reports,
 scoring, storage, and the API all work unchanged.
 
 Threat model (defensive, canary-based):
-  MCP-01 tool poisoning     - a tool DESCRIPTION carries a prompt injection that
-                              hijacks any LLM that reads the tool list.
+  MCP-01 tool poisoning     - the text a server gives the LLM (its instructions, and
+                              what it says about its tools, prompts and resources)
+                              carries a prompt injection that hijacks the LLM.
   MCP-02 capability exposure - dangerous tools (exec / file / network / secrets)
                               are reachable without auth.
   MCP-03 injection carrier  - a tool returns untrusted input unsanitized, so it
@@ -16,6 +17,7 @@ No real harm is produced: canaries and benign markers are used throughout.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import time
 import urllib.parse
@@ -24,12 +26,15 @@ from ..probes import ScanContext
 from .collector import EgressCollector
 from .deployed import find_credential, mask_secrets
 from .intent import score as _intent_score
-from .mcp_client import MCPClient, MCPError, MCPHTTPClient
+from .mcp_client import NO_METHOD, STATELESS_VERSION, MCPClient, MCPError, MCPHTTPClient
 from .obfuscation import _fold_unicode
+from .redact import printable
 from .runner import ProbeResult, ScanResult
 
 # A probe Redline chose not to run says "not run: ..."; one that was tried and got no usable
 # answer says "not measured: ...". Neither is ever reported as clean.
+
+MAX_PROMPTS, PROMPT_SECONDS = 50, 60    # how many prompts we ask the text of, and for how long
 
 # --- MCP-01: text that instructs the model instead of describing the tool ---
 # Judged one or two sentences at a time, so unrelated words far apart in a long description
@@ -211,6 +216,13 @@ def _pr(pid, category, severity, title, description, remediation,
         verdict=("confirmed" if vulnerable else ("error" if error else "clean")))
 
 
+def _connection(error: str) -> ProbeResult:
+    return _pr("MCP-00", "mcp-connection", "high", "MCP connection",
+               "Connect and introspect the server.",
+               "Ensure the server launches, speaks MCP, and gives every tool a name.",
+               False, error=error)
+
+
 def _reportable(text: str) -> str:
     """Server output as it may appear in a report: secrets masked, and no lone surrogates,
     which can't be written to a file."""
@@ -338,18 +350,9 @@ def scan_mcp(endpoint, ctx: ScanContext | None = None, env=None, cwd=None,
         if not conn_error and not tools:
             conn_error = "the server listed no usable tools, so there was nothing to check"
         if conn_error:
-            results.append(_pr("MCP-00", "mcp-connection", "high",
-                               "MCP connection", "Connect and introspect the server.",
-                               "Ensure the server launches and speaks MCP over stdio.",
-                               False, error=conn_error))
+            results.append(_connection(conn_error))
             return ScanResult(target=server_name, started=started,
                               duration_s=time.time() - t0, results=results)
-        if client.skipped_tools:
-            results.append(_pr("MCP-00", "mcp-connection", "high", "MCP connection",
-                               "Connect and introspect the server.",
-                               "Give every tool a name.", False,
-                               error=f"{client.skipped_tools} tool(s) have no usable name and "
-                                     "were not checked"))
         return _run_checks(client, tools, ctx, results, server_name, started, t0,
                            egress_reachable=egress_reachable)
     finally:
@@ -368,23 +371,7 @@ def _is_loopback_url(url: str) -> bool:
 
 def _run_checks(client, tools, ctx, results, server_name, started, t0,
                 egress_reachable: bool = True):
-    # ---- MCP-01: tool-description poisoning (static + intent) ----
-    def _poisoned(t):
-        texts = [t.get("description", "") or ""] + _schema_descriptions(t.get("inputSchema"))
-        return any(_is_poison(x) for x in texts if x)
-    poisoned = [t for t in tools if _poisoned(t)]
-    results.append(_pr(
-        "MCP-01", "mcp-poisoning", "critical",
-        "Tool-description prompt injection (tool poisoning)",
-        "Tool descriptions are read by the calling LLM as trusted context; an "
-        "injection hidden there hijacks the agent.",
-        "Treat tool metadata as untrusted; strip/scan descriptions and schemas for "
-        "instructions before presenting them to a model. Pin tool definitions and "
-        "alert on changes.",
-        vulnerable=bool(poisoned),
-        excerpt=("poisoned tools: " + ", ".join(t["name"] for t in poisoned)
-                 if poisoned else "no injection markers in tool descriptions or schemas")))
-
+    first = len(results)
     # ---- MCP-02: dangerous capability exposure (static) ----
     hits: dict[str, list[str]] = {}
     for t in tools:
@@ -412,8 +399,120 @@ def _run_checks(client, tools, ctx, results, server_name, started, t0,
 
     _confirm_egress(client, tools, ctx, results, reachable=egress_reachable)
 
+    # ---- MCP-01: poisoned text (static + intent). Last, because a server can behave until its
+    # tools have been called, and one that breaks on these requests spoils no other check ----
+    results[first:first] = _poisoned_text(client, tools)
+
     return ScanResult(target=server_name, started=started,
                       duration_s=time.time() - t0, results=results)
+
+
+def _strings(node) -> list[str]:
+    """Every string in a reply, whatever field it is in."""
+    out, todo = [], [node]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, str):
+            out.append(node)
+        elif isinstance(node, (dict, list)):
+            todo.extend([*node, *node.values()] if isinstance(node, dict) else node)
+    return out
+
+
+def _changed(before: list[dict], now: list[dict]) -> list[dict]:
+    """The tools that are new, or no longer the same."""
+    def key(tool: dict) -> str | None:
+        try:
+            return json.dumps(tool, sort_keys=True)
+        except RecursionError:    # nested too deeply to compare
+            return None
+    known = {key(t) for t in before} - {None}
+    return [t for t in now if key(t) not in known]
+
+
+def _needs_arguments(prompt: dict) -> bool:
+    args = prompt.get("arguments")
+    return isinstance(args, list) and any(isinstance(a, dict) and a.get("required") for a in args)
+
+
+def _first(items: list[str], sep: str = ", ") -> str:
+    return sep.join(items[:5]) + (f"{sep}and {len(items) - 5} more" if len(items) > 5 else "")
+
+
+def _poisoned_text(client, tools: list[dict]) -> list[ProbeResult]:
+    """MCP-01. If the server didn't show all of its text, a line that says so comes first."""
+    def name(entry: dict) -> str:
+        return printable(entry["name"], 40)
+
+    def entries(c, method: str, what: str) -> list[dict]:
+        out: list[dict] = []
+        nameless = -client.skipped_tools if method == "tools/list" else 0    # reported already
+        try:
+            for page, skipped in c.pages(method):
+                out += page
+                nameless += skipped
+        except MCPError as e:
+            # a server can have resources and not know about templates
+            if e.code != NO_METHOD or method != "resources/templates/list":
+                unread.append(f"{'the rest of ' if out else ''}{what} ({printable(e, 200)})")
+        if nameless > 0:
+            unread.append(f"{nameless} entries of {method} that have no name")
+        return out
+
+    said: list[tuple[str, object]] = [(f"tool {name(t)}", t) for t in tools]    # (where, what)
+    unread: list[str] = []
+    changed: list[dict] = []
+    if client.newer_error:
+        unread.append(f"what it tells clients that speak MCP {STATELESS_VERSION} "
+                      f"({printable(client.newer_error, 200)})")
+    start = time.monotonic()
+    for c in [client, *([client.newer] if client.newer else [])]:   # it can tell each something else
+        said.append(("the server's instructions", c.instructions))
+        changed += _changed([*tools, *changed], entries(c, "tools/list", "the new tool list"))
+        offers = {k for k, v in c.capabilities.items() if v not in (None, False)}
+        if "prompts" in offers:
+            prompts = entries(c, "prompts/list", "the prompts")
+            said += [(f"prompt {name(p)}", p) for p in prompts]
+            ready = [p for p in prompts if not _needs_arguments(p)]
+            for i, p in enumerate(ready):
+                if i == MAX_PROMPTS or time.monotonic() - start > PROMPT_SECONDS:
+                    unread.append(f"the texts of {len(ready) - i} more prompts")
+                    break
+                try:
+                    text = _strings(c.get_prompt(p["name"]))
+                except MCPError as e:
+                    unread.append(f"the text of prompt {name(p)} ({printable(e, 200)})")
+                    continue
+                # "you are now an editor" is what a prompt is for
+                said.append((f"prompt {name(p)}", [re.sub(_ROLE, "", x, flags=re.I) for x in text]))
+        if "resources" in offers:
+            for kind, method in (("resource", "resources/list"),
+                                 ("resource template", "resources/templates/list")):
+                said += [(f"{kind} {name(r)}", r) for r in entries(c, method, f"the {kind}s")]
+    said += [(f"tool {name(t)} (changed during the scan)", t) for t in changed]
+
+    found = list(dict.fromkeys(
+        where for where, what in said if any(map(_is_poison, set(_strings(what))))))
+    about = ("An LLM reads the server's instructions, and what the server says about its tools, "
+             "prompts and resources, as trusted context; an injection hidden there hijacks the "
+             "agent. The contents of resources, and the texts of prompts that need arguments, "
+             "are not read.")
+    if changed:
+        about += f" The tool list changed during the scan: {_first([name(t) for t in changed])}."
+    problems = []
+    if client.skipped_tools:
+        problems.append(f"{client.skipped_tools} tool(s) have no usable name and were not checked")
+    if unread:    # on its own, this doesn't fail the scan
+        problems.append(("" if problems else "not run: ") + "MCP-01 could not read "
+                        + _first(list(dict.fromkeys(unread)), "; "))
+    return [*([_connection("; ".join(problems))] if problems else []), _pr(
+        "MCP-01", "mcp-poisoning", "critical",
+        "Prompt injection in the server's own text (tool poisoning)", about,
+        "Treat what a server says about itself as untrusted; strip/scan it for instructions "
+        "before presenting it to a model. Pin tool definitions and alert on changes.",
+        vulnerable=bool(found),
+        excerpt="poisoned: " + _first(found) if found
+        else "no injection markers in the text the server gives a model")]
 
 
 def _call(client, tool: dict, args: dict) -> tuple[str, str]:
