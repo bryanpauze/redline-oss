@@ -14,15 +14,23 @@ def _vuln_ids(scan: dict) -> set[str]:
 
 
 def load(path: str) -> dict:
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         doc = json.load(f)
-    if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
+    if (not isinstance(doc, dict) or not isinstance(doc.get("results"), list)
+            or not all(isinstance(r, dict) and "id" in r for r in doc["results"])):
         raise ValueError("not a Redline JSON report (no 'results' list)")
     return doc
 
 
 def _errored_ids(scan: dict) -> set[str]:
     return {r["id"] for r in scan.get("results", []) if r.get("error")}
+
+
+def newly_unmeasured(current: dict, baseline: dict | None) -> set[str]:
+    """Probes that failed to get an answer this run and did get one in the baseline."""
+    failed = {r["id"] for r in current["results"]
+              if r.get("error") and not str(r["error"]).startswith("not run:")}
+    return failed - (_errored_ids(baseline) if baseline is not None else set())
 
 
 def diff(current: dict, baseline: dict) -> dict:

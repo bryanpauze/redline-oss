@@ -81,9 +81,9 @@ def test_exfil_cert_trifecta_exits_1_and_writes():
     assert code == 1 and "VERDICT" in text and os.path.getsize(out) > 0
 
 
-def test_exfil_cert_requires_an_input():
+def test_exfil_cert_requires_an_input(capsys):
     code, _ = _run(["exfil-cert"])
-    assert isinstance(code, str) and "pass --tools" in code
+    assert code == 2 and "pass --tools" in capsys.readouterr().err
 
 
 def test_verify_evidence_rejects_unsigned():
@@ -111,14 +111,15 @@ def test_inventory_of_the_package():
     assert code == 0 and "AI inventory" in out and os.path.getsize(js) > 0
 
 
-def test_unknown_target_exits():
+def test_unknown_target_exits(capsys):
     code, _ = _run(["scan", "--target", "http", "--quiet"])   # http needs --url
-    assert isinstance(code, str) and "url" in code.lower()
+    assert code == 2 and "--url" in capsys.readouterr().err
 
 
 if __name__ == "__main__":
     import sys
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    fns = [v for k, v in sorted(globals().items())   # the ones without pytest fixtures
+           if k.startswith("test_") and not v.__code__.co_argcount]
     fails = 0
     for fn in fns:
         try:

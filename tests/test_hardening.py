@@ -165,15 +165,14 @@ def test_fingerprint_unreachable_is_inconclusive():
     assert r["inconclusive"] and r["defense_class"] == "INCONCLUSIVE"
 
 
-def test_cli_sarif_has_anchor_and_bad_profile_is_clean_error(tmp_path):
+def test_cli_sarif_has_anchor_and_bad_profile_is_clean_error(tmp_path, capsys):
     from redline.cli import main
     sarif = tmp_path / "nested" / "out.sarif"
     assert main(["scan", "--target", "mock", "--quiet", "--sarif", str(sarif)]) == 1
     loc = json.loads(sarif.read_text())["runs"][0]["results"][0]["locations"][0]
     assert loc["physicalLocation"]["artifactLocation"]["uri"] == "redline.target"
-    with pytest.raises(SystemExit) as e:
-        main(["scan", "--target", "mock", "--quiet", "--profile", "nope"])
-    assert "unknown profile" in str(e.value)
+    assert main(["scan", "--target", "mock", "--quiet", "--profile", "nope"]) == 2
+    assert "error: unknown profile" in capsys.readouterr().err
 
 
 def test_cli_bad_baseline_exits_2(tmp_path):
