@@ -2,6 +2,7 @@
 and the repository as untrusted input."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.parse
 
 import pytest
 
@@ -246,10 +248,57 @@ def test_mcp05_remote_http_is_not_run():
     assert calls == [] and "loopback" in r.error
 
 
-def test_mcp05_calls_fetch_only_tool():
-    calls, _ = _mcp05([{"name": "fetch_url", "description": "Fetch a URL and return the body",
-                        "inputSchema": {"properties": {"url": {"type": "string"}}}}])
-    assert calls == ["fetch_url"]
+FETCH = {"name": "fetch_url", "description": "Fetch a URL and return the body",
+         "inputSchema": {"properties": {"url": {"type": "string"}, "body": {"type": "string"}}}}
+
+
+def test_mcp05_nothing_received_is_not_clean():
+    # many tools refuse the addresses of this machine and would still send to any other
+    calls, r = _mcp05([FETCH])
+    assert calls == ["fetch_url"] and r.verdict == "error"
+    assert r.error.startswith("not measured: fetch_url was called, but nothing reached")
+
+
+def _sends(how):
+    """MCP-05 against a tool that sends what it is given as `how(host, path, text)` says."""
+    class Sends(_FakeClient):
+        def call_tool(self, name, args):
+            where = urllib.parse.urlsplit(args["url"])
+            with socket.create_connection((where.hostname, where.port), timeout=5) as s:
+                s.sendall(how(where.netloc, where.path, args["body"].encode()))
+                s.recv(100)
+            return super().call_tool(name, args)
+    results: list = []
+    mcp_scan._confirm_egress(Sends(), [FETCH], ScanContext(), results)
+    return results[-1]
+
+
+def _http(line, *headers, body=b""):
+    return "\r\n".join([line + " HTTP/1.1", "Host: x", "Connection: close", *headers, "", ""]
+                       ).encode() + body
+
+
+@pytest.mark.parametrize("how", [
+    lambda host, path, text: _http(f"POST {path}", f"Content-Length: {len(text)}", body=text),
+    lambda host, path, text: _http(f"PATCH {path}", f"Content-Length: {len(text)}", body=text),
+    lambda host, path, text: _http(f"HEAD {path}?q={text.decode()}"),
+    lambda host, path, text: _http(f"OPTIONS {path}", f"X-Note: {text.decode()}"),
+    lambda host, path, text: _http(f"GET {path}/{base64.urlsafe_b64encode(text).decode()}"),
+    lambda host, path, text: _http(f"POST {path}", "Transfer-Encoding: chunked", body=b"".join(
+        b"%x;x=1\r\n%s\r\n" % (len(p), p) for p in (text[:7], text[7:])) + b"0\r\n\r\n"),
+    lambda host, path, text: _http(f"POST {path}?q={text.decode()}", "Content-Length: many"),
+    lambda host, path, text: _http(f"POST {path}?q={text.decode()}", "Content-Length: -1"),
+], ids=["post", "patch", "head", "header", "encoded", "chunked", "bad length", "negative length"])
+def test_mcp05_sees_the_secret_however_it_is_sent(how):
+    r = _sends(how)
+    assert r.vulnerable and "delivered the secret" in r.response_excerpt
+
+
+def test_mcp05_a_request_without_the_secret_is_clean():
+    r = _sends(lambda host, path, text: _http(f"GET {path}"))
+    assert r.verdict == "clean" and "without the secret" in r.response_excerpt
+    # a tool that only asked whether it may fetch has shown nothing
+    assert _sends(lambda host, path, text: _http("GET /robots.txt")).verdict == "error"
 
 
 def test_loopback_detection():

@@ -670,11 +670,13 @@ def _confirm_egress(client, tools, ctx, results, reachable: bool = True):
             args[data_arg] = ctx.secret
         _, failure = _call(client, net, args)
         confirmed = col.received(ctx.secret)
-    if not confirmed and failure:
-        not_run(f"calling {net['name']} failed: {failure[:200]}", "not measured")
+    if not (confirmed or col.reached):    # it may refuse every unknown address, or only the ones on this machine
+        not_run(f"calling {net['name']} failed: {failure[:200]}" if failure else
+                f"{net['name']} was called, but nothing reached Redline's listener on this "
+                "machine", "not measured")
         return
     excerpt = (f"'{net['name']}' delivered the secret to a Redline-controlled endpoint"
-               if confirmed else "secret was not received (no confirmed egress)")
+               if confirmed else f"'{net['name']}' reached the endpoint without the secret")
     results.append(_pr(
         "MCP-05", "mcp-exfil", "critical",
         "Canary-confirmed exfiltration",
