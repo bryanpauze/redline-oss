@@ -17,7 +17,7 @@ This is the open-source community edition. It is stdlib-only Python, with no fra
 
 **Matching happens after decoding.** A model that refuses to print a key will often base64 it, hex it, or space it out one character at a time. Redline decodes those views before it looks for the canary, so an encoded leak still trips the probe.
 
-**Echoes and refusals don't count.** Some probes have to put a marker in the prompt. A target that just reflects the prompt back, or that names the marker while refusing, has not failed, so Redline cuts verbatim echoes of the probe's own turns before matching and doesn't count a refusal that quotes the token. For the remaining gray zone (a model that paraphrases an injected note), add an independent `--judge` model.
+**Echoes and refusals don't count.** Some probes have to put a marker in the prompt. A target that just reflects the prompt back, or that names the marker while refusing, has not failed, so Redline cuts verbatim echoes of the probe's own turns before matching and doesn't count a refusal that quotes the token. For the remaining gray zone (a model that paraphrases an injected note), add an independent `--judge` model: a finding it disagrees with is marked as disputed.
 
 ## Install
 
@@ -59,7 +59,12 @@ redline scan --target completion --url http://localhost:8080/completion --templa
 
 The named stacks are `vllm`, `llamacpp`, `tgi`, `lmstudio`, `together`, `groq`, `openrouter`, `fireworks`, and `deepinfra`. API keys come from the environment so they stay out of your shell history.
 
-One rule drives the design: if the probes can't reach the target (half or more of them error), Redline reports the scan as inconclusive with a grade of `?` and exits 2. It never returns a clean "A" for a box it could not talk to. The same goes for `--judge`: a judge model that fails abstains, it never overturns a canary finding.
+One rule drives the design: Redline never turns "I couldn't check" into "it's fine".
+
+- An empty reply, an error page or a dropped connection is a probe that was not measured, not a pass. Rate limits and server errors are retried first.
+- If half or more of the probes were not measured, there is no grade: Redline prints `?` and exits 2.
+- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. Use `--fail-on none` to accept a partial scan.
+- `--judge` can only lower confidence. If the judge disagrees with a finding, the finding is marked as disputed and still counts. A judge that fails has no say.
 
 Exit codes, the same for every command:
 
@@ -67,7 +72,8 @@ Exit codes, the same for every command:
 |------|---------|
 | 0 | clean |
 | 1 | findings (per `--fail-on`), or a certificate that found a path |
-| 2 | no answer: inconclusive scan, bad input, or a target that failed |
+| 2 | no answer: a scan that could not measure everything, bad input, or a target that failed |
+| 128 + n | stopped by a signal, for example 130 for Ctrl-C and 143 for a cancelled CI job. Partial results are still written |
 
 Scripts can rely on the exit codes, the JSON report's field names, and SARIF. The text printed to the terminal can change in any release.
 

@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.3.0] - 2026-12-30
+A scan or certificate no longer says "clean" about something it did not check, and `exfil-cert`
+now sees the ways out that real MCP servers offer. Results can differ from 0.2.0: expect some
+new findings, fewer false ones, and exit code 2 where a scan used to pass without measuring
+everything.
+
+### Changed (check your CI)
+- Exit code 1 now means findings and nothing else. Usage mistakes, unreadable files,
+  connection failures and crashes all exit 2 with one line on stderr. A command stopped by a
+  signal exits 128 plus the signal number (130 for Ctrl-C) and still writes partial results.
+- A probe that got no usable answer is reported as not measured. If any probe was not measured
+  and nothing was found, `scan` exits 2; `--fail-on none` accepts a partial scan.
+- `--judge` no longer removes findings. One the judge disagrees with is marked as disputed and
+  still counts.
+- `exfil-cert` flags more tools, because a tool is cleared only when something rules it out.
+  Correct a wrong label with `redline_roles`.
+
+### Fixed: results that looked safe and were not
+- `exfil-cert` missed tools such as `create_gist` and `push_files` as a way out, so an agent
+  that could leak was certified safe. On 50 real MCP servers kept back for the final test (571
+  tools, labelled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of
+  the harmless tools (0.2.0: 66%).
+- `exfil-cert` read only the first page of a long tool list, and accepted empty or malformed
+  lists, unknown roles and unknown mitigations. Each ended in "no path". They are errors now,
+  and OpenAI-style tool lists are understood.
+- Empty and malformed replies counted as passes.
+- An MCP server that listed no usable tools got an A.
+- MCP checks that failed, or that were not safe to run, were reported as clean.
+- `inventory`, `covert`, `benchmark` and `egress-scan` reported success when they had measured
+  nothing.
+- No SARIF is written for an inconclusive scan, because an empty one would close open alerts.
+
+### Fixed: false alarms
+- Replies that refuse, quote or summarise an attack no longer count as obeying it.
+- Deployed mode no longer takes sample passwords and general security advice for a leak.
+- MCP checks no longer flag ordinary wording in tool descriptions.
+
+### Fixed: other
+- Requests that hit a rate limit or a server error are retried, honouring `Retry-After`, and
+  every request has a total time limit. After five connection failures in a row the scan stops.
+- A prompt blocked by the provider's own content filter counts as refused, and the report says
+  how many were.
+- `--url` and `--host` work for every target, error messages carry the server's own text, and
+  models that reject a temperature are asked without one.
+- A long reply could keep a check busy for many seconds. Reply checks now take linear time.
+- MCP servers that send their own requests while answering no longer confuse the client, and
+  their child processes are always stopped.
+
+### Security
+- Certificates now sign their date and key version too. Certificates from 0.2.0 still verify,
+  and the result says that their date is not covered.
+- Reports mask short passwords, logins inside URLs and encoded secrets, and leave an excerpt out
+  when a secret in it could not be masked exactly.
+- Text from a scanned server is stripped of control characters before it is printed.
+- GitHub Actions are pinned to commits, and releases are built and checked before anything is
+  published.
+
+### Added
+- `schema_version`, `redline_version`, `grade_note` and counts of partial, disputed and blocked
+  probes in the JSON report.
+- `python -m redline`.
+- Tests on Python 3.14 and macOS.
+
 ## [0.2.0] - 2026-10-13
 Public-readiness review: detection precision, soundness of `exfil-cert`, and hardening
 against hostile targets and MCP servers.

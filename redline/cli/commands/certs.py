@@ -3,12 +3,7 @@ from __future__ import annotations
 
 import json
 
-from ..shared import write_json
-
-
-def _plain(text: str, limit: int = 160) -> str:
-    """Server-supplied text for the terminal: one line, no control characters."""
-    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+from ..shared import CLIError, plain, write_json
 
 
 def cmd_exfil_cert(a) -> int:
@@ -21,7 +16,7 @@ def cmd_exfil_cert(a) -> int:
     elif a.mcp_command:
         doc = certify_mcp(a.mcp_command, "stdio", mitigations=a.mitigation)
     else:
-        raise ValueError("pass --tools, --mcp-command, or --mcp-url")
+        raise CLIError("pass --tools, --mcp-command, or --mcp-url")
     signed = (doc.get("signature") or {}).get("signed")
     print(f"\n  Exfiltration certificate for {doc['target']}  "
           + ("(signed, HMAC-SHA256)" if signed else "(UNSIGNED: set REDLINE_AUDIT_KEY to sign)"))
@@ -29,13 +24,13 @@ def cmd_exfil_cert(a) -> int:
     for path in doc["exfiltration_paths"]:
         shown = path["sink"][:5]
         for name in shown:
-            print("    way out: " + _plain(f"{name}: {doc['sink_reasons'].get(name, '')}"))
+            print("    way out: " + plain(f"{name}: {doc['sink_reasons'].get(name, '')}"))
         if len(path["sink"]) > len(shown):
             print(f"    and {len(path['sink']) - len(shown)} more")
     if doc["taken_on_trust"]:
         print("  Taken on your word, not checked:")
         for item in doc["taken_on_trust"]:
-            print("    " + _plain(item))
+            print("    " + plain(item))
     if a.out:
         write_json(a.out, doc)
     return 1 if doc["status"] == "exfiltration_path_exists" else 0
