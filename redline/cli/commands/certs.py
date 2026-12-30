@@ -7,7 +7,7 @@ from ..shared import CLIError, plain, write_json
 
 
 def cmd_exfil_cert(a) -> int:
-    from ...core.exfilcert import certify_graph, certify_mcp
+    from ...core.exfilcert import CLEAN, LEAK, certify_graph, certify_mcp
     if a.tools:
         with open(a.tools) as f:
             doc = certify_graph(json.load(f), mitigations=a.mitigation)
@@ -28,18 +28,23 @@ def cmd_exfil_cert(a) -> int:
         print(f"  Note : no usable answer when asked in MCP {version}, so a tool that the server "
               "shows only to newer clients would be missing here")
     for path in doc["exfiltration_paths"]:
-        shown = path["sink"][:5]
-        for name in shown:
-            print("    way out: " + plain(f"{name}: {doc['sink_reasons'].get(name, '')}"))
-        if len(path["sink"]) > len(shown):
-            print(f"    and {len(path['sink']) - len(shown)} more")
+        for title, names in (("way out", path["sink"]),
+                             ("not ruled out", path["sink_not_ruled_out"])):
+            for name in names[:5]:
+                print(f"    {title}: " + plain(f"{name}: {doc['sink_reasons'].get(name, '')}"))
+            if len(names) > 5:
+                print(f"    and {len(names) - 5} more")
     if doc["taken_on_trust"]:
         print("  Taken on your word, not checked:")
         for item in doc["taken_on_trust"]:
             print("    " + plain(item))
+    if doc["status"] == CLEAN:
+        print("  Not covered, because a tool list doesn't show it:")
+        for item in doc["not_covered"]:
+            print("    " + item)
     if a.out:
         write_json(a.out, doc)
-    return 1 if doc["status"] == "exfiltration_path_exists" else 0
+    return {CLEAN: 0, LEAK: 1}.get(doc["status"], 2)
 
 
 def cmd_verify_evidence(a) -> int:

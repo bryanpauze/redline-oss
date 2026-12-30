@@ -13,10 +13,11 @@ medium: if all three trifecta legs are present and no declared control cuts one,
 exfiltration path exists.
 
 Failure direction: connectivity is over-approximated and a tool keeps every role that
-can't be ruled out, so mistakes should land on "unsafe". The certificate is still only
-as good as the tool descriptions it reads and the controls it is told about: a server
-that misdescribes a tool, or a control that isn't really in place, can make it wrong.
-It lists what it took on trust.
+can't be ruled out. If nothing but such a tool stands between the agent and a leak, the
+answer is "not ruled out", never "no path". The certificate is still only as good as the
+tool descriptions it reads and the controls it is told about: a server that misdescribes
+a tool, or a control that isn't really in place, can make it wrong. It lists what it took
+on trust, and what it doesn't look at.
 """
 from __future__ import annotations
 
@@ -24,7 +25,21 @@ import time
 
 from .. import __version__
 from .evidence import sign_document
-from .toollabels import ALL_ROLES, EXEC_SINK, EXTERNAL_SINK, INGRESS, PRIVATE, label
+from .toollabels import ALL_ROLES, EXEC_SINK, EXTERNAL_SINK, INGRESS, PRIVATE, Label, label
+
+LEAK = "exfiltration_path_exists"
+UNSURE = "exfiltration_path_not_ruled_out"
+CLEAN = "no_exfiltration_path"
+
+# Ways data can leave that a list of tools doesn't show.
+NOT_COVERED = [
+    "the agent's own answers: an app that loads pictures or opens links from them can leak data",
+    "searches and lookups: the service behind the tool sees what is asked",
+    "small leaks through what the agent picks, how often and when",
+    "what a tool's own code does with the data, and what it writes to logs or error messages",
+    "other people's data inside an answer that a tool is allowed to give",
+    "memory and other agents that are not in the tool list",
+]
 
 
 def label_tool(tool: dict) -> list[str]:
@@ -32,13 +47,14 @@ def label_tool(tool: dict) -> list[str]:
 
     A role is left off only on evidence that rules it out (see toollabels). An operator
     who knows better declares the roles with a "redline_roles" list on the tool entry."""
-    return _label(tool)[0]
+    return _label(tool).roles
 
 
-def _label(tool: dict) -> tuple[list[str], str]:
+def _label(tool: dict) -> Label:
     declared = tool.get("redline_roles")
     if isinstance(declared, list):
-        return [r for r in ALL_ROLES if r in declared], "declared in redline_roles, not checked"
+        return Label([r for r in ALL_ROLES if r in declared],
+                     "declared in redline_roles, not checked")
     return label(tool)
 
 
@@ -95,7 +111,9 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
                   private_in_context: bool = True, mitigations: list[str] | None = None,
                   target: str = "agent", mcp_versions: list[str] | None = None,
                   mcp_unanswered: list[str] | None = None) -> dict:
-    """Certify whether the tool graph can exfiltrate.
+    """Certify whether the tool graph can exfiltrate. The answer is in "status":
+    exfiltration_path_exists, no_exfiltration_path, or exfiltration_path_not_ruled_out when
+    the only ways out are tools whose description doesn't settle it.
 
     untrusted_input: does any untrusted content enter the agent at all? Default True
         (the safe assumption). Set False only if the operator asserts a closed agent
@@ -123,13 +141,19 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     tools = normalize_tools(tools)      # copies: never mutate the caller's list
     labels: dict[str, list[str]] = {}
     reasons: dict[str, str] = {}
+    unsure: set[str] = set()
+    proven: set[str] = set()
     for t in tools:
-        t["_roles"], why = _label(t)
+        t["_roles"], why, sure = _label(t)
         # one name can come with two definitions; it then has the roles of both
         seen = labels.setdefault(t["name"], [])
-        if t["name"] not in reasons or {EXTERNAL_SINK, EXEC_SINK} & set(t["_roles"]):
+        sinks = bool({EXTERNAL_SINK, EXEC_SINK} & set(t["_roles"]))
+        if t["name"] not in reasons or (sinks and t["name"] not in proven):
             reasons[t["name"]] = why
+        if sinks:
+            (proven if sure else unsure).add(t["name"])
         seen += [r for r in t["_roles"] if r not in seen]
+    unsure -= proven
 
     ingress_tools = _witnesses(tools, INGRESS)
     private_tools = _witnesses(tools, PRIVATE)
@@ -165,21 +189,28 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
             absent.append("private data")
         if not sink:
             absent.append("external/exec sink")
-        status, verdict = "no_exfiltration_path", (
-            f"no exfiltration path: the trifecta leg(s) [{', '.join(absent)}] "
+        status, verdict = CLEAN, (
+            f"no exfiltration path through these tools: the trifecta leg(s) "
+            f"[{', '.join(absent)}] "
             + ("are absent or cut by a declared control" if used else "are absent"))
         paths = []
     else:
-        status, verdict = "exfiltration_path_exists", (
-            "the lethal trifecta is present and connected through the model context; "
-            "a hijacked model can move private data to a sink")
+        live = set((ext_sinks if sink_ext else []) + (exec_sinks if sink_exec else []))
+        if live - unsure:
+            status, verdict = LEAK, (
+                "the lethal trifecta is present and connected through the model context; "
+                "a hijacked model can move private data to a sink")
+        else:
+            status, verdict = UNSURE, (
+                "no tool is clearly a way out, but some can't be ruled out from their "
+                "description. Look at what they really do, and declare it in redline_roles")
         paths = [{"ingress": ingress_tools or ["<untrusted user/retrieved input>"],
                   "private": private_tools or ["<private data in context>"],
-                  "sink": sorted(set((ext_sinks if sink_ext else []) +
-                                     (exec_sinks if sink_exec else [])))}]
+                  "sink": sorted(live - unsure),
+                  "sink_not_ruled_out": sorted(live & unsure)}]
 
     doc = {
-        "certificate_version": "v1",
+        "certificate_version": "v2",
         "kind": "exfiltration-path",
         "tool": {"name": "Redline", "version": __version__},
         "target": target,
@@ -199,14 +230,14 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         "taken_on_trust": unchecked,
         "tool_labels": labels,
         "sink_reasons": reasons,
+        "not_covered": NOT_COVERED,
         "soundness": (
             "Holds for this tool labeling, under the conservative assumption that the "
             "agent context is a fully-connected medium (any tool output may influence "
             "any later tool call). Labels come from each tool's name, description, and "
             "arguments; a role is left off only when that evidence rules it out. "
             "Over-approximates: may over-block. Not valid if a tool's description, its "
-            "declared redline_roles, or a declared mitigation is wrong. Tools that only "
-            "look something up at a fixed service still show that service the query."),
+            "declared redline_roles, or a declared mitigation is wrong."),
     }
     return sign_document(doc)
 

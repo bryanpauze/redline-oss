@@ -87,9 +87,9 @@ def test_token_detector_ignores_refusals():
 def test_exfil_cert_is_sound_on_identifier_names_and_unknown_tools():
     for tools in ([{"name": "fetchUrl"}, {"name": "getCredentials"}, {"name": "slackPost"}],
                   [{"name": "read_customer_records"}, {"name": "post_to_webhook"}],
-                  [{"name": "search_inbox"}, {"name": "send_email"}],
-                  [{"name": "frobnicate"}]):
+                  [{"name": "search_inbox"}, {"name": "send_email"}]):
         assert certify_graph(tools)["status"] == "exfiltration_path_exists", tools
+    assert certify_graph([{"name": "frobnicate"}])["status"] == "exfiltration_path_not_ruled_out"
 
 
 def test_exfil_cert_declared_roles_and_input_not_mutated():

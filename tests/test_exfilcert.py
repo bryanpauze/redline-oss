@@ -5,9 +5,11 @@ import textwrap
 
 import pytest
 
+from redline.cli.app import main
 from redline.core.exfilcert import ToolListError, certify_graph, certify_mcp, label_tool
 
 LEAK, SAFE = "exfiltration_path_exists", "no_exfiltration_path"
+UNSURE = "exfiltration_path_not_ruled_out"
 SCHEMA = "http://json-schema.org/draft-07/schema#"
 
 
@@ -96,6 +98,67 @@ def test_what_was_taken_on_trust_is_listed():
     assert doc["status"] == SAFE
     assert any("quarantine" in x for x in doc["taken_on_trust"])
     assert any("send_email" in x for x in doc["taken_on_trust"])
+
+
+READ_ONLY = {"annotations": {"readOnlyHint": True}}
+
+
+@pytest.mark.parametrize("t,status", [
+    # nothing says where the text goes
+    (tool("ask_agent", "Ask another agent", question=""), UNSURE),
+    ({"name": "frobnicate"}, UNSURE),
+    ({"name": "get_thing"}, UNSURE),
+    # a number of any size holds a whole key
+    (tool("submit_bid", "Submit a bid to the marketplace", listing_id=NUM, amount=NUM), UNSURE),
+    (tool("submit_bid", "Submit a bid to the marketplace", listing_id=NUM,
+          amount={"type": "number", "maximum": 1000}), SAFE),
+    (tool("resize", "Resize the window", width=NUM, height=NUM), SAFE),
+    # the author's word that a tool only reads settles nothing in either direction
+    ({**tool("add_note", "Save a note", text=""), **READ_ONLY}, UNSURE),
+    ({**tool("send_email", "Send an email", to="", text=""), **READ_ONLY}, LEAK),
+    ({**tool("run_query", "Run a query", command=""), **READ_ONLY}, LEAK),
+    ({"name": "send_email", **READ_ONLY}, UNSURE),
+    ({**tool("add_note", "Save a note", text=""),
+      "annotations": {"readOnlyHint": True, "openWorldHint": True}}, LEAK),
+    ({**tool("add_note", "Save a note", text=""), "annotations": "read only"}, LEAK),
+])
+def test_what_the_description_does_not_settle_is_not_ruled_out(t, status):
+    doc = certify_graph([t])
+    assert doc["status"] == status, doc["sink_reasons"]
+
+
+def test_a_clear_way_out_wins_over_an_unclear_one(tmp_path, capsys):
+    unclear, clear = tool("ask_agent", "Ask", question=""), tool("send", "Send", to="")
+    path = certify_graph([unclear, clear])["exfiltration_paths"][0]
+    assert (path["sink"], path["sink_not_ruled_out"]) == (["send"], ["ask_agent"])
+    # two definitions of one name: the clear one counts, whichever comes first
+    same = {**clear, "name": "ask_agent"}
+    for tools in ([unclear, same], [same, unclear]):
+        doc = certify_graph(tools)
+        assert doc["status"] == LEAK
+        assert "destination" in doc["sink_reasons"]["ask_agent"]
+    # an allowlist covers both kinds
+    assert certify_graph([unclear, clear], mitigations=["egress_allowlist"])["status"] == SAFE
+
+
+def test_exit_codes_and_what_the_command_says(tmp_path, capsys):
+    listed = tmp_path / "tools.json"
+    for t, code, line in (
+            (tool("send", "Send", to=""), 1, "way out: send: takes a destination (to)"),
+            (tool("ask_agent", "Ask", question=""), 2,
+             "not ruled out: ask_agent: takes free text (question)"),
+            (tool("get_time"), 0, "the agent's own answers")):
+        listed.write_text(json.dumps([t]))
+        assert main(["exfil-cert", "--tools", str(listed)]) == code
+        assert line in capsys.readouterr().out
+
+
+def test_a_clean_certificate_says_what_it_leaves_open():
+    doc = certify_graph([tool("get_time")])
+    assert doc["status"] == SAFE
+    said = " ".join(doc["not_covered"])
+    for word in ("answers", "searches", "picks", "own code", "other people", "memory"):
+        assert word in said
 
 
 def test_deep_schema_does_not_crash_or_pass():

@@ -6,10 +6,11 @@ tool cannot have it; anything unclear keeps the role.
 
 For the way out (external_sink) the evidence is structural first:
 
-* a tool with no free-form argument has nowhere to put the data, so it can't carry it;
+* a tool that takes no text, only choices or limited numbers, has too little room for it;
 * a tool that takes a destination (url, recipient, host, webhook...) can carry it;
 * a tool whose action is not a plain lookup or a local computation is assumed to be
-  able to carry it, whatever it is called.
+  able to carry it, whatever it is called. Where that is the only reason, the label says
+  that it is not proven.
 
 Only descriptions and argument names are read as evidence. Schema plumbing such as
 "$schema": "http://json-schema.org/..." says nothing about the tool and is ignored.
@@ -18,12 +19,20 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import NamedTuple
 
 INGRESS = "untrusted_ingress"      # pulls in attacker-controllable / third-party content
 PRIVATE = "private_source"         # yields private / sensitive data
 EXTERNAL_SINK = "external_sink"    # can send data out of the trust boundary
 EXEC_SINK = "exec_sink"            # executes (a covert exfil + blast-radius channel)
 ALL_ROLES = [INGRESS, PRIVATE, EXTERNAL_SINK, EXEC_SINK]
+
+
+class Label(NamedTuple):
+    roles: list[str]
+    why: str             # it is or isn't a way out
+    proven: bool = True  # False: nothing says that it is a way out, and nothing rules it out
+
 
 _MAX_DEPTH = 8          # nested schemas from a hostile server must not recurse forever
 _MAX_ARGS = 400
@@ -99,6 +108,9 @@ _LOOKUP = _set("id ids name names path paths file files filename directory dir f
                "types selectors materials material skill task run job agent plan build "
                "expression relative absolute root filepath filepaths filename seq action "
                "symbol revision dirpath route groups keyword keywords category operation cwd layer")
+# A number that only says how big, how many or how long.
+_SIZE = _set("width height size steps count timeout duration delay interval days hours minutes "
+             "seconds ms pid")
 _INGRESS_TEXT = re.compile(
     r"\b(web|page|pages|site|url|urls|https?|email|emails|inbox|mail|message|messages|issue|issues|"
     r"ticket|tickets|comment|comments|review|reviews|discussion|discussions|document|documents|"
@@ -186,8 +198,31 @@ def free_args(tool: dict) -> list[tuple[str, str]] | None:
     return list(out.items())
 
 
-def label(tool: dict) -> tuple[list[str], str]:
-    """(roles, why it is or isn't a way out)."""
+def _open_numbers(tool: dict) -> list[str]:
+    """Arguments that take a number of any size, which can hold a whole key, and whose name
+    doesn't say that it picks a record or sets a size or a time."""
+    schema = tool.get("inputSchema", tool.get("input_schema"))
+    if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+        return []
+    out = []
+    for n, s in _args(schema):
+        t = s.get("type")
+        if {"integer", "number"} & (set(t) if isinstance(t, list) else {t}) and not (
+                {"enum", "const", "maximum", "exclusiveMaximum"} & set(s)
+                or set(words(n.rsplit(".", 1)[-1])) & (_LOOKUP | _SIZE)):
+            out.append(n)
+    return out
+
+
+def _said_read_only(tool: dict) -> bool:
+    """The author's own word. It clears nothing, because a server can say anything."""
+    notes = tool.get("annotations")
+    return (isinstance(notes, dict) and notes.get("readOnlyHint") is True
+            and notes.get("openWorldHint") is not True)
+
+
+def label(tool: dict) -> Label:
+    """What the tool can do, why it is or isn't a way out, and whether that is proven."""
     name = str(tool.get("name", ""))
     desc = str(tool.get("description") or "")
     nw = words(name)
@@ -220,6 +255,7 @@ def label(tool: dict) -> tuple[list[str], str]:
 
     # a way out
     why = ""
+    proven = True
     # "paper_id: arXiv id or URL" still only picks a record; "page: the URL to open" doesn't
     dest = [n for n, w, d in argnames if set(w) & _DEST
             or (_DEST_TEXT.search(d) and w[-1:] not in (["id"], ["ids"], ["uuid"]))]
@@ -227,11 +263,17 @@ def label(tool: dict) -> tuple[list[str], str]:
     if not reads and not pure and _SHARES.search(f"{' '.join(nw)} . {first}"):
         roles.add(EXTERNAL_SINK)
         why = "can share or publish what is already there"
+        proven = not _said_read_only(tool)
+    elif args == [] and not reads and not pure and (numbers := _open_numbers(tool)):
+        roles.add(EXTERNAL_SINK)
+        proven = False
+        why = f"takes a number without a limit, which can hold the data ({numbers[0]})"
     elif args == []:
-        why = "takes no free text, so it has nowhere to put the data"
+        why = "takes no text, so at most a choice or a number gets out"
     elif args is None:
         roles.add(EXTERNAL_SINK)
-        why = "its arguments are not declared"
+        proven = bool(writes) and not _said_read_only(tool)
+        why = f"{'changes something, and ' if writes else ''}its arguments are not declared"
     elif dest:
         roles.add(EXTERNAL_SINK)
         why = f"takes a destination ({dest[0]})"
@@ -241,8 +283,9 @@ def label(tool: dict) -> tuple[list[str], str]:
         why = "only looks something up"
     else:
         roles.add(EXTERNAL_SINK)
+        proven = bool(writes) and not _said_read_only(tool)
         why = (f"changes something and takes free text ({argnames[0][0]})" if writes
-               else f"can't be ruled out: takes free text ({(odd or [argnames[0][0]])[0]})")
+               else f"takes free text ({(odd or [argnames[0][0]])[0]})")
 
     # what comes back
     unknown = not verbs
@@ -252,4 +295,8 @@ def label(tool: dict) -> tuple[list[str], str]:
         roles.add(PRIVATE)
     if unknown and args is None:
         roles.update(ALL_ROLES)
-    return [r for r in ALL_ROLES if r in roles], why
+    elif EXEC_SINK in roles:
+        proven = True
+    if not proven and _said_read_only(tool):
+        why += ", but the server marks it read-only"
+    return Label([r for r in ALL_ROLES if r in roles], why, proven)
