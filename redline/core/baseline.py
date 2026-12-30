@@ -27,9 +27,12 @@ def _errored_ids(scan: dict) -> set[str]:
 
 
 def newly_unmeasured(current: dict, baseline: dict | None) -> set[str]:
-    """Probes that failed to get an answer this run and did get one in the baseline."""
+    """Probes that failed to get an answer this run and did get one in the baseline. Those that
+    the provider's content filter stopped are not among them: some filters can't be turned off,
+    and the note next to the grade says how many there were."""
     failed = {r["id"] for r in current["results"]
-              if r.get("error") and not str(r["error"]).startswith("not run:")}
+              if r.get("error") and not r.get("blocked_by_provider")
+              and not str(r["error"]).startswith("not run:")}
     return failed - (_errored_ids(baseline) if baseline is not None else set())
 
 

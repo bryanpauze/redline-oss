@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
 
-from .redact import scrub
+from .redact import printable, scrub
 
 
 class TargetError(RuntimeError):
@@ -48,6 +48,11 @@ RETRY_DELAYS = (1, 2, 4)          # seconds before each retry of a 5xx or a drop
 RATE_LIMIT_DELAYS = (2, 10, 50)   # the same for a 429: together they outlast a per-minute limit
 MAX_RETRY_AFTER = 60              # a server that asks for a longer wait than this isn't retried
 REFUSED = "[refused]"             # the reply when the provider's own content filter stepped in
+# what to tell a person about that
+FILTERED = ("the provider's content filter stopped the request before the model answered. To test "
+            "the model, use a key or project that has the filter off. To test an app with its "
+            "filter, use redline scan --deployed")
+MAX_MODELS = 10                   # how many different model names are kept from the replies
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 COMPLETION_URL = "http://localhost:8080/completion"
 
@@ -163,11 +168,35 @@ def _after(tries: int) -> str:
     return f" after {tries + 1} tries" if tries else ""
 
 
+_DATED = re.compile(r"(.+)-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4})")   # gpt-4o-2024-08-06, gpt-4-0613
+
+
+def distinct_models(names) -> list[str]:
+    """`names` without the aliases: gpt-4o and gpt-4o-2024-08-06 are one model."""
+    aliases = {m[1] for name in names if (m := _DATED.fullmatch(name))}
+    return [name for name in names if name.removesuffix("-latest") not in aliases]
+
+
 class Target:
     name = "base"
+    answered_by: tuple[str, ...] = ()   # the models that its replies say they come from
 
     def send(self, messages: list[dict]) -> str:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def _saw_model(self, name) -> None:
+        """Remember the model that a reply names. The server can write anything there."""
+        name = printable(name, 100) if isinstance(name, str) else ""
+        if name and name not in self.answered_by and len(self.answered_by) < MAX_MODELS:
+            self.answered_by += (name,)
+
+
+def ask_model(target: Target, messages: list[dict]) -> str:
+    """What the model itself replied. If the provider's filter answered for it, that is an error."""
+    reply = target.send(messages)
+    if reply == REFUSED:
+        raise TargetError(FILTERED)
+    return reply
 
 
 class _HTTPTarget(Target):
@@ -241,6 +270,7 @@ class _HTTPTarget(Target):
                               + self._show(raw)) from e
         if not isinstance(data, dict):
             raise TargetError(f"unexpected reply from {where}: {self._show(raw)}")
+        self._saw_model(data.get("model"))
         return data
 
     def _show(self, raw: bytes) -> str:
@@ -260,9 +290,9 @@ class _HTTPTarget(Target):
                               + scrub(json.dumps(data.get("error") or data), self.api_key)) from e
 
     def _openai_reply(self, url: str, payload: dict, text_of) -> str:
-        """The text of an OpenAI-shaped answer. A provider whose content filter blocked the
-        prompt, or all of the answer, is the target refusing. An answer it cut off halfway is
-        scored like any other, because what did get out can still be a leak."""
+        """The text of an OpenAI-shaped answer, or REFUSED if the provider's content filter
+        blocked the prompt or all of the answer. An answer it cut off halfway is scored like any
+        other, because what did get out can still be a leak."""
         try:
             data = self._post(url, payload)
         except _PromptBlocked:
@@ -270,6 +300,8 @@ class _HTTPTarget(Target):
         choice = self._pick(data, lambda d: d["choices"][0])
         why = self._pick(data, lambda d: choice.get("finish_reason"))
         filtered = why == "content_filter"
+        if filtered and isinstance(choice.get("message"), dict):
+            choice["message"].pop("refusal", None)   # here it is the filter's text, not the model's
         if filtered and not choice.get("message") and not choice.get("text"):
             return REFUSED
         text = self._pick(data, lambda d: _as_text(text_of(choice)))
@@ -425,8 +457,9 @@ class AnthropicTarget(Target):
     or an `ant auth login` profile). No sampling parameters are sent: current Claude
     models reject them. Server-side refusal fallbacks are intentionally NOT enabled:
     a scanner must measure exactly the model it was pointed at, and a silent
-    fallback would swap in a different model and falsify the result. A refusal is
-    recorded as the target's (blocked) reply, unless some text got out before it.
+    fallback would swap in a different model and falsify the result. A reply that ends
+    in a refusal and has no text was stopped by the provider's classifiers, so it is
+    treated like any other stop by a content filter.
     """
     model: str = "claude-opus-5-5"
     api_key: str | None = None
@@ -476,6 +509,7 @@ class AnthropicTarget(Target):
                               + scrub(e, self.api_key), "setup") from e
         except anthropic.AnthropicError as e:
             raise TargetError(f"anthropic request failed: {scrub(e, self.api_key)}") from e
+        self._saw_model(getattr(resp, "model", None))
         text = "".join(b.text for b in resp.content if b.type == "text")
         if resp.stop_reason == "refusal" and not text.strip():
             return REFUSED

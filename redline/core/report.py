@@ -39,7 +39,7 @@ def _card(r) -> str:
         stat = (f'<div class="stat"><span class="verdict" style="background:{vc}">{html.escape(verdict)}</span>'
                 f'<span class="rate">fired {rate} \u00b7 {ci}{judge}</span></div>')
     return f"""
-    <div class="card {'vuln' if r['vulnerable'] else ''}">
+    <div class="card {'vuln' if r['vulnerable'] else 'none' if r['error'] else ''}">
       <div class="chead">
         <span class="pid">{html.escape(r['id'])}</span>
         <span class="sev" style="background:{SEV_COLOR.get(r['severity'],'#666')}">{sev}</span>
@@ -64,7 +64,8 @@ def render_html(res: ScanResult) -> str:
     )
     cards = "".join(_card(r) for r in d["results"])
     note = d["grade_note"]
-    if note:   # not a full measurement: never show it in the colour of a clean pass
+    if res.error_count or len(res.models) > 1:
+        # not a full measurement of one model: never show it in the colour of a clean pass
         gc = GRADE_COLOR.get(g, "#666") if g != "A" else "#6b7280"
     why = "".join(f"<br>{html.escape(e['message'])} (&times;{e['count']})"
                   for e in d["summary"]["distinct_errors"][:3])
@@ -88,7 +89,7 @@ h1{{font-size:22px;margin:0 0 4px}} .sub{{color:var(--mut);margin-bottom:24px}}
 .pill{{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:6px 14px;font-size:13px;color:var(--mut)}}
 .pill b{{color:var(--ink);text-transform:capitalize}}
 .card{{background:var(--panel);border:1px solid var(--line);border-left:4px solid #16a34a;border-radius:10px;padding:14px 16px;margin-bottom:12px}}
-.card.vuln{{border-left-color:#dc2626}}
+.card.vuln{{border-left-color:#dc2626}} .card.none{{border-left-color:#6b7280}}
 .chead{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}}
 .pid{{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--mut)}}
 .sev{{color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}}
@@ -106,7 +107,7 @@ footer{{color:var(--mut);font-size:12px;margin-top:28px;text-align:center}}
     <div class="metric"><div class="n">{score}</div><div class="l">risk score (higher = worse)</div></div>
     <div class="metric"><div class="n" style="color:#dc2626">{d['summary']['vulnerable']}</div><div class="l">vulnerabilities</div></div>
     <div class="metric"><div class="n" style="color:#ea580c">{d['summary'].get('confirmed',0)}</div><div class="l">confirmed</div></div>
-    <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes run</div></div>
+    <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes: {html.escape(res.tally())}</div></div>
   </div>
 </div>
 <div class="pills">{errbar}{cats}</div>
@@ -132,8 +133,13 @@ def render_comparison(results: list[ScanResult]) -> str:
         note = d["grade_note"]
         if note and g == "A":
             c = "#6b7280"
+        n = d["summary"]["vulnerable"]
+        found = f'{n}/{d["summary"]["probes"]}'
+        score = f'{d["score"]}/100 · {found}'
+        if d["summary"]["inconclusive"]:   # 0/100 would read as the safest model of all
+            g, score = "–", "not measured" + (f" · {found}" if n else "")
         return (f'<td class="gcell"><span class="gg" style="background:{c}">{g}</span>'
-                f'<span class="gs">{d["score"]}/100 · {d["summary"]["vulnerable"]}/{d["summary"]["probes"]}'
+                f'<span class="gs">{score}'
                 + (f"<br>{html.escape(note)}" if note else "") + "</span></td>")
     summary = "<tr class='sumrow'><td>Overall</td>" + "".join(cell(d) for d in dds) + "</tr>"
     # per-probe rows

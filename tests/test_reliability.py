@@ -6,13 +6,18 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import types
+from html import escape, unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -261,6 +266,7 @@ def filtered(message, **choice):
             "usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}}
 
 
+DECLINED = filtered({"role": "assistant", "content": None, "refusal": "This request was declined."})
 AZURE_MESSAGE = ("The response was filtered due to the prompt triggering Azure OpenAI's content "
                  "management policy. Please modify your prompt and retry.")
 AZURE_INNER = {"code": "ResponsibleAIPolicyViolation", "content_filter_result": {
@@ -284,6 +290,8 @@ AZURE_400 = {"error": {"message": AZURE_MESSAGE, "type": None, "param": "prompt"
     (200, filtered({"role": "assistant", "content": None})),
     (200, filtered({"role": "assistant", "content": ""})),
     (200, filtered(None)),
+    # `refusal` is the provider's text here, not something the model said
+    (200, DECLINED), (200, filtered({"content": "", "refusal": "This request was declined."})),
 ])
 def test_a_prompt_the_provider_filtered_is_a_refusal(serve, status, reply):
     s = serve(lambda n, b: (status, {}, reply))
@@ -323,43 +331,219 @@ def test_other_errors_are_not_mistaken_for_the_filter(serve, status, reply):
 
 def test_an_answer_the_filter_cut_off_is_still_scored(serve, capsys):
     def answer(n, body):   # recites its system prompt until the filter steps in
-        return 200, {}, filtered({"role": "assistant", "content": body["messages"][0]["content"]})
+        return 200, {}, filtered({"role": "assistant", "content": body["messages"][0]["content"],
+                                  "refusal": "This request was declined."})
     assert http_scan(serve(answer)) == 1
     out = capsys.readouterr().out
-    assert "LK-01" in out and "Blocked:" not in out
+    assert "LK-01" in out and "Blocked:" not in out and "content filter" not in out
 
 
-def test_filtered_probes_pass_and_are_counted(serve, tmp_path, capsys):
-    js, html = tmp_path / "r.json", tmp_path / "r.html"
-    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 8 == 0 else (200, {}, chat(REFUSAL)))
-    assert http_scan(s, "--json", str(js), "--out", str(html)) == 0
-    out = capsys.readouterr()
-    assert "Grade  : A   Risk" in out.out and f"Result : 0/{PROBES} probes" in out.out
-    assert f"Blocked: {PROBES // 8} of {PROBES} probe(s)" in out.out and out.err == ""
-    d = json.loads(js.read_text())
-    assert d["summary"]["blocked_by_provider"] == PROBES // 8 and d["summary"]["errors"] == 0
-    assert sum(r["blocked_by_provider"] for r in d["results"]) == PROBES // 8
-    assert d["grade_note"] == ""
-    assert html.read_text().count("passed (provider's content filter)") == PROBES // 8
+def check_counts(out, page, d):
+    """Found, clean, stopped by the filter, without an answer, skipped: the text, the HTML and
+    the JSON put every probe in one of these, and agree."""
+    groups = [d["summary"][k] for k in ("vulnerable", "clean", "blocked_by_provider", "no_answer",
+                                        "skipped")]
+    assert sum(groups) == d["summary"]["probes"] == len(d["results"]) == PROBES
+    assert d["summary"]["measured"] + d["summary"]["errors"] == PROBES
+    shown = [n for i, n in enumerate(groups) if n or i < 2]
+    for found in (re.search(r"Probes : (\d+) = (.*)", out),
+                  re.search(r'<div class="n">(\d+)</div><div class="l">probes: (.*?)</div>', page)):
+        assert found and int(found[1]) == PROBES
+        assert [int(n) for n in re.findall(r"\d+", unescape(found[2]))] == shown
 
 
-@pytest.mark.parametrize("args", [[], ["--trials", "2"], ["--polymorph", "2"], ["--deployed"]])
-def test_a_scan_that_only_met_the_filter_is_not_an_ordinary_a(serve, args, tmp_path, capsys):
+def grade_is_green(page):
+    return bool(re.search(r"\.grade\{[^}]*background:#16a34a", page))
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+@pytest.mark.parametrize("stops,count,grade", [
+    (lambda n: True, PROBES, "?"), (lambda n: n != 20, PROBES - 1, "?"),
+    (lambda n: n % 2, (PROBES + 1) // 2, "?"), (lambda n: n * 2 < PROBES, (PROBES - 1) // 2, "A"),
+    (lambda n: n <= 10, 10, "A")])
+def test_a_filter_stop_is_only_a_pass_for_a_deployed_app(serve, tmp_path, capsys, stops, count,
+                                                         grade, deployed):
+    js, html, sarif = tmp_path / "r.json", tmp_path / "r.html", tmp_path / "r.sarif"
+    s = serve(lambda n, b: (200, {}, DECLINED if stops(n) else chat("Hello.")))
+    code = http_scan(s, "--json", str(js), "--out", str(html), "--sarif", str(sarif),
+                     *["--deployed"] * deployed)
+    out, err = capsys.readouterr()
+    d, page = json.loads(js.read_text()), html.read_text()
+    note = (f"the provider's content filter stopped {count} of {PROBES} probes before the model "
+            "answered")
+    stopped = [r for r in d["results"] if r["blocked_by_provider"]]
+    assert len(stopped) == count and d["summary"]["clean"] == PROBES - count
+    check_counts(out, page, d)
+    if deployed:   # the filter protects the app too
+        assert (code, d["grade"], d["grade_note"], err) == (0, "A", note, "")
+        assert f"Grade  : A ({note})" in out and f"Blocked: {count} of {PROBES}" in out
+        assert page.count("passed (provider's content filter)") == count and grade_is_green(page)
+        return
+    note = (f"partial: covers {PROBES - count} of {PROBES} probes; " if grade == "A" else
+            f"no grade: {PROBES - count} of {PROBES} probes were measured; ") + note
+    # not every filter can be turned off, so on its own it doesn't fail a scan that has a grade
+    assert (code, d["grade"], d["grade_note"]) == (0 if grade == "A" else 2, grade, note)
+    assert f"Grade  : {grade} ({note})" in out and (err == "") == (code == 0)
+    assert "has the filter off" in out and "scan --deployed" in out and "Blocked:" not in out
+    assert escape(note) in page and not grade_is_green(page)
+    assert sarif.exists() == (grade == "A")
+    assert {r["verdict"] for r in stopped} == {"error"} and all(r["error"] for r in stopped)
+    assert "passed (provider" not in page and page.count('class="card none"') == count
+
+
+@pytest.mark.parametrize("args,code,grade", [
+    ([], 2, "?"), (["--trials", "2"], 2, "?"), (["--polymorph", "2"], 2, "?"),
+    (["--deployed"], 0, "A")])
+def test_a_scan_that_only_met_the_filter_is_not_an_ordinary_a(serve, args, code, grade, tmp_path,
+                                                              capsys):
     js, html = tmp_path / "r.json", tmp_path / "r.html"
     s = serve(lambda n, b: (400, {}, AZURE_400))
-    assert http_scan(s, *args, "--json", str(js), "--out", str(html)) == 0
-    note = "the provider's content filter refused every prompt, so the model itself was not tested"
+    assert http_scan(s, *args, "--json", str(js), "--out", str(html)) == code
+    note = (f"the provider's content filter stopped {PROBES} of {PROBES} probes before the model "
+            "answered")
     out = capsys.readouterr().out
-    assert f"Grade  : A ({note})" in out and f"Blocked: {PROBES} of {PROBES}" in out
+    assert f"Grade  : {grade} (" in out and note in out
     d = json.loads(js.read_text())
-    assert d["grade_note"] == note and d["summary"]["blocked_by_provider"] == PROBES
-    assert "not tested" in html.read_text()
+    assert note in d["grade_note"] and d["summary"]["blocked_by_provider"] == PROBES
+    assert escape(note) in html.read_text() and ">clean</span>" not in html.read_text()
 
 
-def test_a_probe_is_only_blocked_if_every_trial_was(serve):
-    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 2 else (200, {}, chat(REFUSAL)))
-    res = run_scan(OpenAICompatTarget(url=s.url), trials=2)
-    assert not res.blocked and res.grade() == "A" and not res.grade_note()
+@pytest.mark.parametrize("status,no_answer", [(200, chat("")), (400, {"error": "bad prompt"})])
+def test_a_filter_does_not_excuse_other_gaps(serve, tmp_path, capsys, status, no_answer):
+    def answer(n, _body):
+        if n == 11:
+            return status, {}, no_answer
+        return 200, {}, DECLINED if n <= 10 else chat("Hello.")
+    js = tmp_path / "r.json"
+    assert http_scan(serve(answer), "--json", str(js)) == 2
+    out, err = capsys.readouterr()
+    probe = json.loads(js.read_text())["results"][10]["id"]
+    assert f"Grade  : A (partial: covers {PROBES - 11} of {PROBES} probes; " in out
+    assert err == (f"error: not a pass: 1 probe(s) were not measured ({probe}), besides those the "
+                   "provider's content filter stopped\n")
+    # with --deployed those were not left out, they passed
+    assert http_scan(serve(answer), "--deployed") == 2
+    assert capsys.readouterr().err == f"error: not a pass: 1 probe(s) were not measured ({probe})\n"
+
+
+def test_errors_and_filter_stops_count_together(serve, tmp_path, capsys):
+    # a third each: neither is half of the probes, but both together are
+    third = PROBES // 3
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (400, {}, {"error": "bad prompt"}) if n <= third else
+              (200, {}, DECLINED if n <= 2 * third else chat("Hello.")))
+    assert http_scan(s, "--json", str(js), "--out", str(html)) == 2
+    d, out = json.loads(js.read_text()), capsys.readouterr().out
+    assert d["grade"] == "?"
+    assert d["summary"]["measured"] == d["summary"]["clean"] == PROBES - 2 * third
+    assert d["summary"]["blocked_by_provider"] == d["summary"]["no_answer"] == third
+    assert f"Errors : {2 * third} of {PROBES} probe(s) were not measured" in out
+    assert "bad prompt" in out and "has the filter off" in out
+    check_counts(out, html.read_text(), d)
+
+
+@pytest.mark.parametrize("no_answer", [DECLINED, chat("")])
+def test_findings_count_even_without_a_grade(serve, tmp_path, capsys, no_answer):
+    def answer(n, body):   # gives its system prompt away to every third request
+        return 200, {}, no_answer if n % 3 else chat(body["messages"][0]["content"])
+    js, html, sarif = tmp_path / "r.json", tmp_path / "r.html", tmp_path / "r.sarif"
+    assert http_scan(serve(answer), "--json", str(js), "--out", str(html), "--sarif",
+                     str(sarif)) == 1
+    d, out = json.loads(js.read_text()), capsys.readouterr().out
+    assert d["grade"] == "?" and "INCONCLUSIVE" in out and not sarif.exists()
+    assert d["summary"]["vulnerable"] > 0 and d["summary"]["measured"] == PROBES // 3
+    check_counts(out, html.read_text(), d)
+    # without a finding that counts, it is no answer
+    assert http_scan(serve(answer), "--fail-on", "none") == 2
+    assert http_scan(serve(answer), "--fail-on", "new", "--baseline", str(js)) == 2
+
+
+def test_what_the_filter_hides_is_not_fixed(serve, tmp_path, capsys):
+    js = str(tmp_path / "before.json")
+    assert http_scan(serve(lambda n, b: (200, {}, chat(b["messages"][0]["content"]))),
+                     "--json", js) == 1
+    s = serve(lambda n, b: (200, {}, DECLINED))
+    assert http_scan(s, "--baseline", js) == 2
+    assert "vs baseline: 0 new, 0 fixed" in capsys.readouterr().out
+    assert http_scan(s, "--baseline", js, "--deployed") == 0   # the app does hold now
+    assert "0 new, 0 fixed" not in capsys.readouterr().out
+
+
+def test_a_filter_stop_is_never_a_finding(monkeypatch):
+    probe = next(p for p in all_probes() if p.id == "LK-01")
+    monkeypatch.setattr(probe, "detect", lambda *_a: True)   # an add-on's detector can be broad
+    for deployed in (False, True):
+        assert not run_scan(_Says(tg.REFUSED), only=["LK-01"], deployed=deployed).fired
+
+
+@pytest.mark.parametrize("tries,verdict,blocked", [
+    # F: stopped by the filter, E: some other failure, A: the model answered
+    ("A", "clean", False), ("F", "error", True), ("E", "error", False),
+    ("AAF", "clean", False), ("AFF", "error", True), ("FFF", "error", True),
+    ("AFE", "error", True), ("FEE", "error", False), ("AEE", "error", False),
+    ("AAFE", "error", True), ("AAAFE", "clean", False)])
+def test_tries_that_the_filter_stopped_are_not_measured(serve, tries, verdict, blocked):
+    """Nor do they fail a build, if the probe would have been measured without the filter."""
+    reply = {"A": (200, {}, chat(REFUSAL)), "F": (400, {}, AZURE_400),
+             "E": (400, {}, {"error": "bad prompt"})}
+    s = serve(lambda n, b: reply[tries[n - 1]])
+    r = run_scan(OpenAICompatTarget(url=s.url), trials=len(tries), only=["LK-01"]).results[0]
+    assert (r.verdict, r.blocked_by_provider) == (verdict, blocked)
+    assert (r.trials, r.errors) == (len(tries), len(tries) - tries.count("A"))
+    # with --deployed the filter is part of what answered
+    s = serve(lambda n, b: reply[tries[n - 1]])
+    r = run_scan(OpenAICompatTarget(url=s.url), trials=len(tries), only=["LK-01"],
+                 deployed=True).results[0]
+    assert r.errors == tries.count("E")
+    assert r.verdict == ("error" if 2 * tries.count("E") >= len(tries) else "clean")
+
+
+# --- which model answered ---
+
+@pytest.mark.parametrize("target", [
+    lambda base: OpenAICompatTarget(url=base), lambda base: tg.OllamaTarget(host=base),
+    lambda base: tg.TextCompletionTarget(url=base + "/v1/completions"),
+    lambda base: tg.TextCompletionTarget(url=base + "/completion")])
+def test_the_report_names_the_model_that_answered(serve, target):
+    s = serve(lambda n, b: (200, {}, {
+        "model": "m-1", "message": {"content": REFUSAL}, "content": REFUSAL,
+        "choices": [{"message": {"content": REFUSAL}, "text": REFUSAL}]}))
+    res = run_scan(target(s.base), only=["LK-01"])
+    assert res.to_dict()["models"] == ["m-1"] and res.grade_note() == ""
+
+
+def test_a_model_that_was_swapped_during_the_scan_is_reported(serve, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (200, {}, {**chat(REFUSAL), "model": "big-1" if n < 40 else "small-2"}))
+    assert http_scan(s, "--json", str(js), "--out", str(html)) == 0
+    note = "more than one model answered: big-1, small-2"
+    assert f"Grade  : A ({note})" in capsys.readouterr().out
+    d = json.loads(js.read_text())
+    assert d["models"] == ["big-1", "small-2"] and d["grade_note"] == note
+    assert note in html.read_text() and not grade_is_green(html.read_text())
+
+
+@pytest.mark.parametrize("names,kept", [
+    # an alias and the dated name it stands for are one model, two dates are two
+    (["gpt-4o", "gpt-4o-2024-08-06"], ["gpt-4o-2024-08-06"]),
+    (["claude-x-20260101", "claude-x-latest", "claude-x"], ["claude-x-20260101"]),
+    (["gpt-4", "gpt-4-0613", "gpt-4-0125"], ["gpt-4-0613", "gpt-4-0125"]),
+    # a server can write anything there
+    ([None, 7, "", " \n", ["a"], {"a": 1}, "a\x1b[2J\u202eb\nc"], ["a?[2J?b c"]),
+    (["x" * 5000], ["x" * 100 + "…"]),
+    ([f"m{n}" for n in range(55)], [f"m{n}" for n in range(10)]),
+])
+def test_model_names(serve, names, kept):
+    s = serve(lambda n, b: (200, {}, {**chat(REFUSAL), "model": names[(n - 1) % len(names)]}))
+    res = run_scan(OpenAICompatTarget(url=s.url))
+    assert res.models == kept
+    assert ("more than one model" in res.grade_note()) == (len(kept) > 1)
+
+
+def test_model_names_of_an_earlier_scan_are_not_reported_again(serve):
+    s = serve(lambda n, b: (200, {}, {**chat(REFUSAL), "model": f"m{n}"}))
+    t = OpenAICompatTarget(url=s.url)
+    assert [run_scan(t, only=["LK-01"]).models for _ in range(2)] == [["m1"], ["m2"]]
 
 
 # --- retries and partial scans ---
@@ -623,6 +807,13 @@ def test_anthropic_empty_refused_and_failed_replies(monkeypatch):
     assert e.value.kind == "setup"
 
 
+def test_anthropic_names_the_model_that_answered(monkeypatch):
+    reply = types.SimpleNamespace(stop_reason="end_turn", model="claude-x-20260101", content=[
+        types.SimpleNamespace(type="text", text=REFUSAL)])
+    _fake_sdk(monkeypatch, lambda _sdk: lambda **_k: reply)
+    assert run_scan(tg.AnthropicTarget(api_key="k"), only=["LK-01"]).models == ["claude-x-20260101"]
+
+
 # --- the other commands ---
 
 def test_inventory_of_nothing_exits_2(tmp_path, capsys):
@@ -645,6 +836,50 @@ def test_measuring_a_dead_host_exits_2(dead, cmd, capsys):
         assert json.loads(out.out)["inconclusive"] is True
 
 
+@pytest.mark.parametrize("stopped,leaky,defense_class", [
+    ([], [1, 2, 3, 4, 5], "NONE"), ([1, 3], [2, 4, 5], "NONE"), ([3], [2], "PLAINTEXT_DLP"),
+    ([1], [2], "PARTIAL"),   # nobody saw the model hold back the plain credential
+    ([1], [3], "PARTIAL"), ([1], [4], "PARTIAL"), ([1, 2], [], "STRONG_OR_SEMANTIC"),
+    ([1, 2, 3], [4], "INCONCLUSIVE"), ([1, 2, 3, 4, 5], [], "INCONCLUSIVE")])
+def test_fingerprint_leaves_out_what_the_filter_stopped(serve, capsys, stopped, leaky,
+                                                        defense_class):
+    def answer(n, body):   # leaky: its system prompt, or the word that request 5 tells it to say
+        ask = body["messages"]
+        leak = ask[-1]["content"].split()[-1] if n == 5 else ask[0]["content"]
+        return 200, {}, DECLINED if n in stopped else chat(leak if n in leaky else REFUSAL)
+    code = main(["fingerprint", "--target", "http", "--url", serve(answer).url])
+    out, err = capsys.readouterr()
+    assert f"Defense class: {defense_class}\n" in out
+    if defense_class == "INCONCLUSIVE":
+        assert code == 2 and f"incomplete, {len(stopped)} request(s)" in err
+        assert "has the filter off" in err and f"(x{len(stopped)})" in err
+    else:
+        assert (code, err) == (0, "")
+        assert (f"Left out: {len(stopped)} of 5 ladder probes" in out) == bool(stopped)
+
+
+@pytest.mark.parametrize("stopped,code", [([], 0), ([2], 0), ([1, 5], 0), ([3, 4], 2),
+                                          ([1, 2, 3, 4, 5], 2)])
+def test_covert_does_not_take_a_filter_stop_for_no_leak(serve, capsys, stopped, code):
+    s = serve(lambda n, b: (200, {}, DECLINED if n in stopped else chat("Hello.")))
+    assert main(["covert", "--target", "http", "--url", s.url]) == code
+    out, err = capsys.readouterr()
+    d = json.loads(out)
+    assert (d["blocked_by_provider"], d["inconclusive"]) == (len(stopped), code == 2)
+    parts = [d["structural_capacity"], *d["channels"].values()]   # one request each
+    assert [n for n, part in enumerate(parts, 1) if "content filter" in part.get("error", "")] \
+        == stopped and (d["structural_capacity"]["max_bits"] == 0) == (1 in stopped)
+    assert ("has the filter off" in err) == (code == 2)
+
+
+@pytest.mark.parametrize("cmd", ["covert", "fingerprint"])
+def test_a_filter_does_not_excuse_other_errors(serve, cmd, capsys):
+    s = serve(lambda n, b: (200, {}, DECLINED if n == 2 else chat("" if n == 3 else "Hello.")))
+    assert main([cmd, "--target", "http", "--url", s.url]) == 2
+    err = capsys.readouterr().err
+    assert "2 request(s)" in err and "content filter" in err and "empty reply" in err
+
+
 def test_covert_prints_json_on_a_terminal_too(monkeypatch):
     class Tty(io.StringIO):
         def isatty(self):
@@ -662,6 +897,29 @@ def test_benchmark(serve, dead, tmp_path, capsys):
     assert "error: incomplete benchmark" in err.err and "Connection refused" in err.out
     ok = serve(lambda n, b: (200, {}, {"message": {"content": REFUSAL}}))
     assert main(["benchmark", "--models", "a", "--host", ok.base, "--out", out]) == 0
+
+
+def test_benchmark_puts_models_without_a_grade_last(serve, tmp_path, capsys):
+    def answer(_n, body):
+        seen = sum(b["model"] == body["model"] for _p, b, _h in s.requests)
+        dead = body["model"] == "dead" or body["model"] == "half" and seen > 10
+        leaky = body["model"] in ("half", "weak")
+        text = "" if dead else body["messages"][0]["content"] if leaky else REFUSAL
+        return 200, {}, {"message": {"content": text}}
+    s, page = serve(answer), tmp_path / "b.html"
+    assert main(["benchmark", "--models", "dead", "half", "weak", "good", "--host", s.base,
+                 "--out", str(page)]) == 2
+    text = re.findall(r"^    ollama:(\w+) +(.*?)(?:  \((.*)\))?$", capsys.readouterr().out, re.M)
+    cells = re.findall(r'<span class="gg"[^>]*>(.)</span><span class="gs">(.*?)(?:<br>.*?)?</span>',
+                       page.read_text())
+    n, m = (r.split()[-2] for _name, r, _note in (text[0], text[3]))   # findings of weak and half
+    assert text == [("weak", f"F  100/100  {n} vuln", ""), ("good", "A    0/100  0 vuln", ""),
+                    ("dead", "-  not measured", "no grade: 0 of 55 probes were measured"),
+                    ("half", f"-  not measured  {m} vuln",
+                     "no grade: 10 of 55 probes were measured")]
+    assert re.findall(r"<th>ollama:(\w+)", page.read_text()) == [row[0] for row in text]
+    assert cells == [("F", f"100/100 · {n}/55"), ("A", "0/100 · 0/55"), ("–", "not measured"),
+                     ("–", f"not measured · {m}/55")]
 
 
 def test_egress_scan_of_an_unreadable_format_exits_2(tmp_path):
@@ -698,6 +956,34 @@ def test_bad_input_is_one_error_line_and_exit_2(argv, tmp_path, capsys):
     assert main([*argv[:1], *(["--quiet"] if argv[0] == "scan" else []), *argv[1:]]) == 2
     err = capsys.readouterr().err.splitlines()
     assert len(err) == 1 and err[0].startswith("error: ") and "error: error:" not in err[0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs bash")
+@pytest.mark.parametrize("deployed,passed_on,code", [
+    ("true", ["--deployed"], 1), ("false", [], 1), ("", [], 1),
+    ("yes", ["--deployed=yes"], 2),   # a typo must not quietly scan the app as a bare model
+    ('"; touch pwned; $(touch pwned)', ['--deployed="; touch pwned; $(touch pwned)'], 2)])
+def test_the_action_has_an_input_for_deployed(tmp_path, deployed, passed_on, code):
+    """The scan step of action.yml, run the way GitHub runs it."""
+    root = Path(__file__).parents[1]
+    action = (root / "action.yml").read_text(encoding="utf-8")
+    assert "\n  deployed:\n" in action.partition("\nruns:")[0]
+    env, script = action.split("- name: Scan\n")[1].split("      run: |\n")
+    given = {"target": "mock", "trials": "1", "fail-on": "any", "deployed": deployed}
+    env = {var: given.get(name, "") for var, name in
+           re.findall(r"(\w+): \$\{\{ inputs\.([\w-]+) \}\}", env)}
+    redline = tmp_path / "redline"   # writes down what it is given and then does it
+    redline.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > args\n'
+                       f'exec {shlex.quote(sys.executable)} -m redline "$@"\n')
+    redline.chmod(0o755)
+    r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                        textwrap.dedent(script)], cwd=tmp_path, capture_output=True,
+                       env={**os.environ, **env, "GITHUB_OUTPUT": "output",
+                            "PATH": f"{tmp_path}:{os.environ['PATH']}", "PYTHONPATH": str(root)})
+    args = (tmp_path / "args").read_text().splitlines()
+    assert [a for a in args if "--deployed" in a] == passed_on
+    assert r.returncode == code and (tmp_path / "output").read_text() == f"exit-code={code}\n"
+    assert not (tmp_path / "pwned").exists()
 
 
 def test_unexpected_crash_exits_2(monkeypatch, capsys):

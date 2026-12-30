@@ -21,6 +21,10 @@ inputs:
     description: MCP server launch command (target=mcp)
     required: false
     default: ""
+  deployed:
+    description: true if the target is a deployed app, not a bare model. The provider's content filter then counts as part of it
+    required: false
+    default: "false"
   trials:
     description: Trials per probe (confidence intervals when > 1)
     required: false
@@ -52,7 +56,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: 0 clean / 1 findings (per fail-on) / 2 no answer (incomplete scan, bad input or a failed target)
+    description: 0 clean, even if the provider's content filter stopped some probes / 1 findings (per fail-on) / 2 no answer (no grade, probes without an answer, bad input or a failed target)
     value: ${{ steps.scan.outputs.exit-code }}
 
 runs:
@@ -82,6 +86,7 @@ runs:
         IN_MODEL: ${{ inputs.model }}
         IN_URL: ${{ inputs.url }}
         IN_COMMAND: ${{ inputs.command }}
+        IN_DEPLOYED: ${{ inputs.deployed }}
         IN_TRIALS: ${{ inputs.trials }}
         IN_FAIL_ON: ${{ inputs.fail-on }}
         IN_BASELINE: ${{ inputs.baseline }}
@@ -96,6 +101,11 @@ runs:
         [ -n "$IN_URL" ]      && args+=(--url "$IN_URL")
         [ -n "$IN_COMMAND" ]  && args+=(--command "$IN_COMMAND")
         [ -n "$IN_BASELINE" ] && args+=(--baseline "$IN_BASELINE")
+        case "$IN_DEPLOYED" in
+          true) args+=(--deployed) ;;
+          false|"") ;;
+          *) args+=("--deployed=$IN_DEPLOYED") ;;   # a typo: redline rejects it and exits 2
+        esac
         set +e
         redline "${args[@]}"
         code=$?

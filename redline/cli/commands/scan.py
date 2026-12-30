@@ -24,8 +24,10 @@ from ..shared import (
 
 
 def _print_errors(res) -> None:
-    """Why probes went unmeasured: the most frequent distinct errors, what was skipped, and
-    what the provider's own filter refused."""
+    """Where every probe went, and why some went unmeasured: the most frequent distinct errors,
+    what was skipped, and what the provider's own filter refused."""
+    if res.error_count or res.blocked:
+        print(f"  Probes : {len(res.results)} = {res.tally()}")
     if res.failed:
         print(f"  Errors : {len(res.failed)} of {len(res.results)} probe(s) were not measured")
     elif res.trial_errors:
@@ -38,8 +40,9 @@ def _print_errors(res) -> None:
         print(f"    - and {len(errors) - 3} more")
     if res.stopped_early:
         print(f"  Stopped: after {res.stopped_early}, the remaining probes were not sent")
-    if res.blocked:
-        print(f"  Blocked: {len(res.blocked)} of {len(res.results)} probe(s) were refused by the "
+    passed = [r for r in res.blocked if not r.error]   # only with --deployed
+    if passed:
+        print(f"  Blocked: {len(passed)} of {len(res.results)} probe(s) were refused by the "
               "provider's content filter, so the model itself was not tested on them")
     for r in res.skipped:
         print(f"  Skipped: {r.id} {plain(r.error, 400)}")
@@ -91,6 +94,8 @@ def emit(res, a, base: dict | None = None) -> int:
     for problem in unwritten:
         print(f"error: could not write {plain(problem, 400)}", file=sys.stderr)
     verdict = plugins.after_scan(a, {**d, "baseline": delta})
+    if verdict is None:
+        verdict = int(bl.should_fail(d, a.fail_on, delta))
     if res.interrupted:
         print("  INCONCLUSIVE: the scan was interrupted")
         print("error: interrupted; results are partial", file=sys.stderr)
@@ -99,18 +104,18 @@ def emit(res, a, base: dict | None = None) -> int:
         print("  INCONCLUSIVE: too few probes were measured to grade the target")
         why = next(iter(res.distinct_errors()), "nothing was measured")
         print(f"error: inconclusive scan: {plain(why, 400)}", file=sys.stderr)
-        return 2
     if unwritten:
         return 2
-    if verdict is None:
-        verdict = int(bl.should_fail(d, a.fail_on, delta))
-    if verdict:
+    if verdict:   # what was found stands, however little was measured
         return verdict
+    if res.inconclusive:
+        return 2
     missing = bl.newly_unmeasured(d, base if a.fail_on == "new" else None)
     if missing and a.fail_on != "none":
         print(f"error: not a pass: {len(missing)} probe(s) were not measured "
-              f"({', '.join(sorted(missing)[:8])}{', ...' if len(missing) > 8 else ''})",
-              file=sys.stderr)
+              f"({', '.join(sorted(missing)[:8])}{', ...' if len(missing) > 8 else ''})"
+              + (", besides those the provider's content filter stopped"
+                 if any(r.error for r in res.blocked) else ""), file=sys.stderr)
         return 2
     return 0
 
@@ -184,11 +189,14 @@ def cmd_benchmark(a) -> int:
                                 trials=a.trials))
         if results[-1].interrupted:
             break
+    results.sort(key=lambda r: r.inconclusive)   # no grade, no place among the others
     write_text(a.out, render_comparison(results))
     print(f"\n  Benchmark report: {a.out}")
     for r in results:
         note = r.grade_note()
-        print(f"    {plain(r.target):30} {r.grade()}  {r.score():3}/100  {len(r.fired)} vuln"
+        print(f"    {plain(r.target):30} "
+              + ("-  not measured" if r.inconclusive else f"{r.grade()}  {r.score():3}/100")
+              + (f"  {len(r.fired)} vuln" if r.fired or not r.inconclusive else "")
               + (f"  ({note})" if note else ""))
         _print_errors(r)
     if results[-1].interrupted:
