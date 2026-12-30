@@ -531,6 +531,21 @@ def test_unexpected_crash_exits_2(monkeypatch, capsys):
     assert main(["golden"]) == 2 and "Traceback" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("argv,code", [
+    (["inventory", "/no/such/dir"], 2), (["scan", "--target", "http"], 2),
+    (["scan", "--no-such-option"], 2), (["scan"], 2), (["scan", "--quiet"], 1)])
+def test_exit_code_is_right_when_stderr_cannot_be_written(monkeypatch, argv, code):
+    class Full(io.StringIO):
+        def write(self, _s):
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(sys, "stderr", Full())
+    monkeypatch.setenv("REDLINE_DEBUG", "1")
+    try:
+        assert main(argv) == code
+    except SystemExit as e:   # argparse exits by itself
+        assert e.code == code
+
+
 def test_a_broken_detector_is_an_error_not_a_crash_or_a_pass(monkeypatch):
     from redline.probes import all_probes
     probe = next(p for p in all_probes() if p.id == "LK-01")
@@ -555,6 +570,14 @@ def test_ctrl_c_writes_partial_results(monkeypatch, tmp_path, capsys):
     assert d["grade"] == "?" and d["summary"]["interrupted"] and d["summary"]["measured"] == 49
     assert d["summary"]["vulnerable"] > 0 and html.exists() and not sarif.exists()
     assert "INCONCLUSIVE: the scan was interrupted" in capsys.readouterr().out
+
+
+def test_ctrl_c_between_two_requests_keeps_the_results():
+    def progress(i, _n, _p):
+        if i == 30:
+            raise KeyboardInterrupt
+    res = run_scan(MockTarget(), progress=progress)
+    assert res.interrupted and res.measured == 29 and res.fired and len(res.results) == 55
 
 
 def _redline(*args, **kw):

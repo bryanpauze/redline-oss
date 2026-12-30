@@ -30,6 +30,12 @@ def _describe(e: Exception) -> str:
             "(please report this; REDLINE_DEBUG=1 shows the traceback)")
 
 
+def _complain(message: str) -> None:
+    """Print the error line. The exit code has to be right even if nobody can read stderr."""
+    with contextlib.suppress(OSError, ValueError):
+        print(f"error: {message}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def _clean_exit_on_signals():
     """Turn SIGTERM (what a cancelled CI job gets) and SIGHUP into the Ctrl-C path, so MCP
@@ -62,8 +68,8 @@ def _run(argv) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for register in REGISTRARS:
         register(sub)
-    a = ap.parse_args(argv)
     try:
+        a = ap.parse_args(argv)
         code = a.func(a)
         if sys.stdout:
             sys.stdout.flush()   # so that a closed pipe shows up here, not at interpreter exit
@@ -78,9 +84,10 @@ def _run(argv) -> int:
         message = e.code.removeprefix("error: ")   # sys.exit("message") would exit 1
     except Exception as e:  # noqa: BLE001 - a crash must not exit 1, which means findings
         if os.environ.get("REDLINE_DEBUG"):
-            traceback.print_exc()
+            with contextlib.suppress(OSError, ValueError):
+                traceback.print_exc()
         message = _describe(e)
-    print(f"error: {plain(message, 1000)}", file=sys.stderr)
+    _complain(plain(message, 1000))
     return 2
 
 
@@ -92,6 +99,6 @@ def main(argv=None) -> int:
         try:
             code = _run(argv)
         except KeyboardInterrupt:
-            print("error: interrupted", file=sys.stderr)
+            _complain("interrupted")
             code = 130
         return 128 + received[0] if received else code

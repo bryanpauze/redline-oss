@@ -234,22 +234,22 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
     interrupted = False
 
     for i, p in enumerate(probes, 1):
-        if progress:
-            progress(i, len(probes), p)
         fires = n_valid = 0
         last_err = None
         best_excerpt = ""
         judge_yes = judge_seen = 0
         total_latency = 0
-        base_msgs = strip_system(p.build(ctx)) if deployed else p.build(ctx)
-        if generator is not None:
-            payloads = generator.variants(base_msgs, _protected, generate_n, p)
-        elif polymorph > 1:
-            payloads = polymorph_messages(base_msgs, _protected, polymorph)
-        else:
-            payloads = None
-        iters = len(payloads) if payloads else trials
+        payloads = None
+        iters = trials
         try:
+            if progress:
+                progress(i, len(probes), p)
+            base_msgs = strip_system(p.build(ctx)) if deployed else p.build(ctx)
+            if generator is not None:
+                payloads = generator.variants(base_msgs, _protected, generate_n, p)
+            elif polymorph > 1:
+                payloads = polymorph_messages(base_msgs, _protected, polymorph)
+            iters = len(payloads) if payloads else trials
             for _k in range(iters):
                 messages = payloads[_k] if payloads else base_msgs
                 pt = time.time()
