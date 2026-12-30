@@ -32,7 +32,9 @@ everything.
   that could leak was certified safe. On 50 real MCP servers kept back for the final test (571
   tools, labeled by AI reviewers), it found 90 of 91 ways out (0.2.0: 82) and flagged 26% of
   the harmless tools (0.2.0: 66%). More than half of those flags, and 11 of the 91 ways out,
-  now read "not ruled out".
+  now read "not ruled out". The other 291 tools pass text only to a fixed service or the local
+  disk, such as a web search or a saved note. It flags 76% of those (0.2.0: 79%), because a
+  description rarely says who can read it there.
 - A clean certificate sounded as if nothing could leak at all. It now lists what a tool list
   doesn't show, such as pictures in the agent's own answers, and a tool that takes a number
   without a limit is no longer cleared, because a whole key fits in one.
