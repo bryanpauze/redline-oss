@@ -1,14 +1,14 @@
 """Capability-graph exfiltration certifier.
 
-Model-level defense against prompt injection is provably unwinnable, so this does
-not try. It proves a property of the AGENT'S ARCHITECTURE instead: whether the tool
-graph can leak at all, regardless of how thoroughly the model is jailbroken.
+No model resists every prompt injection, so this checks the AGENT'S ARCHITECTURE
+instead: whether its tools give private data a way out, however thoroughly the model
+is jailbroken.
 
 Exfiltration needs the lethal trifecta in one place: exposure to untrusted content
 (ingress), access to private data (private source), and a way out (external or exec
 sink). In an LLM agent with no information-flow controls, every tool output passes
 through the model's context, so any output can influence any later tool call. The
-sound, conservative assumption is therefore that the context is a fully-connected
+conservative assumption is therefore that the context is a fully-connected
 medium: if all three trifecta legs are present and no declared control cuts one, an
 exfiltration path exists.
 
@@ -102,7 +102,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     private_in_context: is any private data reachable in the agent's context (the
         system prompt, the conversation, retrieved data)? Default True, the safe
         assumption; declare the 'no_private_data' mitigation to assert otherwise.
-    mitigations: declared controls that soundly cut a trifecta leg. Recognized:
+    mitigations: declared controls that cut a trifecta leg. Recognized:
         'no_untrusted_input'  - asserts no untrusted content reaches the model
         'no_private_data'     - asserts no private data is in scope
         'egress_allowlist'    - external sinks are default-deny allowlisted (cuts the
@@ -187,7 +187,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         "tool_labels": {t["name"]: t["_roles"] for t in tools},
         "sink_reasons": {t["name"]: t["_why"] for t in tools},
         "soundness": (
-            "Sound over this tool labeling under the conservative assumption that the "
+            "Holds for this tool labeling, under the conservative assumption that the "
             "agent context is a fully-connected medium (any tool output may influence "
             "any later tool call). Labels come from each tool's name, description, and "
             "arguments; a role is left off only when that evidence rules it out. "

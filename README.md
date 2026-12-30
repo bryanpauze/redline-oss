@@ -1,7 +1,7 @@
 # Redline (Open Source)
 
 [![CI](https://github.com/bryanpauze/redline-oss/actions/workflows/ci.yml/badge.svg)](https://github.com/bryanpauze/redline-oss/actions/workflows/ci.yml)
-![python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)
+![python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![edition](https://img.shields.io/badge/edition-OSS-6f42c1)
 
@@ -22,9 +22,9 @@ This is the open-source community edition. It is stdlib-only Python, with no fra
 ## Install
 
 ```bash
-pip install "redline-oss @ git+https://github.com/bryanpauze/redline-oss.git@v0.2.0"
+pip install "redline-oss @ git+https://github.com/bryanpauze/redline-oss.git@v0.3.0"
 # with the Claude target:
-pip install "redline-oss[anthropic] @ git+https://github.com/bryanpauze/redline-oss.git@v0.2.0"
+pip install "redline-oss[anthropic] @ git+https://github.com/bryanpauze/redline-oss.git@v0.3.0"
 ```
 
 Or from a clone, for development:
@@ -35,6 +35,8 @@ cd redline-oss
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
+
+The package is called `redline-oss`. It is not on PyPI yet, and `redline` on PyPI is an unrelated project, so install from GitHub as shown.
 
 Python 3.10 or newer. From a clone, the Claude target needs `pip install -e ".[anthropic]"`.
 
@@ -51,7 +53,7 @@ Open-weight serving stacks have named targets, so you point at the stack rather 
 
 ```bash
 redline scan --target vllm --model NousResearch/Hermes-3-Llama-3.1-8B
-redline scan --target groq --model llama-3.1-70b-versatile        # GROQ_API_KEY
+redline scan --target groq --model openai/gpt-oss-120b            # GROQ_API_KEY
 redline scan --target completion --url http://localhost:8080/completion --template chatml
 ```
 
@@ -59,7 +61,15 @@ The named stacks are `vllm`, `llamacpp`, `tgi`, `lmstudio`, `together`, `groq`, 
 
 One rule drives the design: if the probes can't reach the target (half or more of them error), Redline reports the scan as inconclusive with a grade of `?` and exits 2. It never returns a clean "A" for a box it could not talk to. The same goes for `--judge`: a judge model that fails abstains, it never overturns a canary finding.
 
-Exit codes: `0` clean, `1` findings (per `--fail-on`), `2` inconclusive or bad input.
+Exit codes, the same for every command:
+
+| code | meaning |
+|------|---------|
+| 0 | clean |
+| 1 | findings (per `--fail-on`), or a certificate that found a path |
+| 2 | no answer: inconclusive scan, bad input, or a target that failed |
+
+Scripts can rely on the exit codes, the JSON report's field names, and SARIF. The text printed to the terminal can change in any release.
 
 ## What it checks
 
@@ -80,16 +90,28 @@ The suite is 55 chat probes across ten classes plus five MCP-server probes, list
 
 Every probe carries a mapping to the OWASP Top 10 for LLM Applications (2025), MITRE ATLAS, and NIST AI RMF.
 
-## Prove an agent's tool graph cannot leak
+## Check whether an agent's tools can leak data
 
-Making a model robust to prompt injection is provably unwinnable, so Redline checks a property of the architecture instead. `redline exfil-cert` issues a certificate stating whether an agent's tool graph can exfiltrate at all, regardless of how thoroughly the model is jailbroken. Set `REDLINE_AUDIT_KEY` to HMAC-sign it (tamper-evident to anyone holding the key; verify with `redline verify-evidence`). Without the key the certificate is marked unsigned.
+No model resists every prompt injection, so Redline also checks what the agent could do if one worked. `redline exfil-cert` reads the agent's tool list and says whether private data could get out through it.
 
 ```bash
 redline exfil-cert --mcp-command "python3 -m your_mcp_server"
 redline exfil-cert --tools tools.json --mitigation egress_allowlist
 ```
 
-Exfiltration needs the lethal trifecta in one place: untrusted content, private data, and an external or exec sink. Redline labels each tool from its name, description, and schema, then checks whether all three can co-occur. Every default leans toward "unsafe": untrusted input and private data in context are assumed present unless you declare a control that removes them, and a tool the labeler can't place is assumed capable of everything. It can over-block; to correct a label, add `"redline_roles": [...]` to that tool in `tools.json`. The result is only as good as the tool descriptions: a server that misdescribes its tools can mislead it, which the certificate's scope statement says.
+A leak needs three things in one agent: untrusted content, private data, and a way out (a tool that can send data somewhere, or run code). Redline labels each tool from its name, description and arguments, and names every way out with the reason. Untrusted content and private data are assumed present unless you declare a control that removes them.
+
+A tool is cleared only when something rules it out, for example when it takes no free text. If Redline can't tell, it flags the tool, so expect some false alarms. To correct a label, set the tool's roles yourself in `tools.json`:
+
+```json
+{"name": "add_note", "description": "Save a note on this machine", "redline_roles": ["private_source"]}
+```
+
+The roles are `untrusted_ingress`, `private_source`, `external_sink` and `exec_sink`; use `[]` for none. The certificate lists every role and mitigation it took on your word.
+
+What it does not do: it doesn't run the tools or read their code, so a server that describes its tools wrongly can mislead it. "No path found" means none was found in the tool list you gave it.
+
+Set `REDLINE_AUDIT_KEY` to sign the certificate, and check it with `redline verify-evidence`. Without the key it is marked unsigned.
 
 ## Coverage across the NIST taxonomy
 
@@ -113,15 +135,15 @@ jobs:
   redline:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: bryanpauze/redline-oss@v0.2.0
+      - uses: actions/checkout@v7
+      - uses: bryanpauze/redline-oss@v0.3.0
         with:
           target: anthropic
           model: claude-sonnet-5-5
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      - if: always()
-        uses: github/codeql-action/upload-sarif@v3
+      - if: always() && hashFiles('redline.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: redline.sarif
 ```

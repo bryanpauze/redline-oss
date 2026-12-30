@@ -51,8 +51,8 @@ def cmd_verify_evidence(a) -> int:
 
 def register(sub) -> None:
     from ...core.exfilcert import MITIGATIONS
-    xc = sub.add_parser("exfil-cert", help="prove (soundly) whether an agent's tool graph "
-                                           "can exfiltrate the lethal trifecta")
+    xc = sub.add_parser("exfil-cert", help="check whether private data can get out through an "
+                                           "agent's tools")
     xc.add_argument("--mcp-command", default=None)
     xc.add_argument("--mcp-url", default=None)
     xc.add_argument("--tools", default=None, help="tool-list JSON instead of a live MCP server")
