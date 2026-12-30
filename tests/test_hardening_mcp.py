@@ -111,6 +111,19 @@ def test_scan_mcp_closes_on_unexpected_exception(hostile, monkeypatch):
     assert closed
 
 
+def _alive(pid: int) -> bool:
+    """A killed child that nobody reaped (a container without an init) is a zombie: dead."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rpartition(")")[2].split()[0] != "Z"
+    except OSError:   # no /proc (macOS), or it went away just now
+        return not os.path.isdir("/proc/self")
+
+
 def test_close_kills_process_group(tmp_path):
     if os.name != "posix":
         pytest.skip("process groups are POSIX-only")
@@ -128,10 +141,10 @@ def test_close_kills_process_group(tmp_path):
             break
         time.sleep(0.05)
     child = int(pidfile.read_text())
+    assert _alive(child)
     c.close()
     time.sleep(0.2)
-    with pytest.raises(ProcessLookupError):
-        os.kill(child, 0)
+    assert not _alive(child)
 
 
 # --- HTTP transport ---
