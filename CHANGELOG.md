@@ -65,6 +65,9 @@ everything.
 - `schema_version`, `redline_version`, `grade_note`, `partial`, and counts of measured, skipped,
   disputed and provider-blocked probes in the JSON report.
 - `python -m redline`.
+- Add-on packages: an installed package can add commands, probes, framework mappings and `scan`
+  options through entry points. `redline --version` lists them, and `REDLINE_NO_ADDONS=1` turns
+  them off.
 - Tests on Python 3.14 and macOS.
 
 ## [0.2.0] - 2026-10-13

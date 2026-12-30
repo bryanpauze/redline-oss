@@ -158,6 +158,28 @@ jobs:
 
 No SARIF is written when a scan has no grade, because an empty file would close your open alerts. After a partial scan, GitHub may close the alerts of probes that were not measured until the next full scan.
 
+## Add-on packages
+
+An installed Python package can add commands, probes, framework mappings and `scan` options. It declares them as entry points:
+
+```toml
+[project.entry-points."redline.commands"]
+acme = "acme_redline:commands"   # commands(subparsers) adds commands
+
+[project.entry-points."redline.probes"]
+acme = "acme_redline:probes"     # probes() returns a list of redline.probes.Probe
+
+[project.entry-points."redline.mappings"]
+acme = "acme_redline:mappings"   # mappings() returns {"ACME-01": {"owasp": ["LLM01"], "aml": ["NISTAML.018"]}}
+
+[project.entry-points."redline.scan"]
+acme = "acme_redline:scan"       # scan.add_arguments(parser) and scan.after_scan(args, report)
+```
+
+`after_scan` gets the JSON report and returns the exit code the findings deserve, or `None` to leave that to `--fail-on`. It can't turn a scan that got no answer into a pass. The details are in [`redline/plugins.py`](redline/plugins.py).
+
+`redline --version` lists the add-ons in use. If one can't be loaded, every command stops with exit code 2, because running without it would check less than you think. `REDLINE_NO_ADDONS=1` turns them all off.
+
 ## More in Redline Enterprise
 
 The open-source edition is the scanner. Redline Enterprise adds the automation, assurance, and platform layers a security team runs day to day:
