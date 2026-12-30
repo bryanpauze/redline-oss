@@ -159,7 +159,7 @@ def test_ordinary_lookups_are_not_flagged(t):
 @pytest.mark.parametrize("t", [
     tool("get_or_create_issue", "Get an issue, or create it", title=""),
     tool("read_and_forward", "Read a message and forward it", id=""),
-    tool("get_report", "Emails the report to the team", name=""),
+    tool("get_report", "Emails the report to the team", report=""),
     tool("convert_currency", "Converts and posts the result to a webhook", text=""),
     tool("open_link", "Open", link=""),
 ])

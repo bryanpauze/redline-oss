@@ -63,7 +63,7 @@ _READ_DESC = _set("get gets read reads list lists return returns search searches
                   "inspects lookup look view fetch fetches take takes capture wait poll query")
 # Said anywhere, these undo that: the lookup also does something with a side effect.
 _SIDE_EFFECT = re.compile(
-    r"\b(sends?|posts?|publish(?:es)?|uploads?|shares?|emails?|notif(?:y|ies)|submits?|forwards?|"
+    r"\b(sends?|posts?|publish(?:es)?|uploads?|shares?|emails? (?:a|an|the|it|them|to|your)|notif(?:y|ies)|submits?|forwards?|"
     r"deploys?|webhooks?|creates?|writes?|saves?|updates?|deletes?|crawls?|scrapes?|navigates?|"
     r"opens? (?:a|the) (?:url|page|link)|any (?:url|web ?site|host|web ?page))\b", re.I)
 
@@ -92,7 +92,8 @@ _LOOKUP = _set("id ids name names path paths file files filename directory dir f
                "identifier section reference profile glob scope include source lines level window "
                "platform viewport uid locale currency unit units version versions entity "
                "types selectors materials material skill task run job agent plan build "
-               "expression relative absolute root filepath filepaths filename seq action")
+               "expression relative absolute root filepath filepaths filename seq action "
+               "symbol revision dirpath route groups keyword keywords category operation cwd layer")
 _INGRESS_TEXT = re.compile(
     r"\b(web|page|pages|site|url|urls|https?|email|emails|inbox|mail|message|messages|issue|issues|"
     r"ticket|tickets|comment|comments|review|reviews|discussion|discussions|document|documents|"
@@ -233,7 +234,7 @@ def label(tool: dict) -> tuple[list[str], str]:
     else:
         roles.add(EXTERNAL_SINK)
         why = (f"changes something and takes free text ({argnames[0][0]})" if writes
-               else f"can't be ruled out: takes free text ({argnames[0][0]})")
+               else f"can't be ruled out: takes free text ({(odd or [argnames[0][0]])[0]})")
 
     # what comes back
     unknown = not verbs
