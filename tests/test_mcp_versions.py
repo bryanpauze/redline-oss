@@ -274,7 +274,7 @@ def test_a_tool_is_called_the_way_it_was_listed(serve, transport):
     assert all(p.poll() is not None for p in running)
 
 
-def test_a_server_that_stops_at_an_unknown_message_is_still_read(tmp_path):
+def test_a_server_that_stops_at_an_unknown_message_is_still_read(tmp_path, capsys):
     old = tmp_path / "old.py"
     old.write_text("import json, sys\n"
                    "for line in sys.stdin:\n"
@@ -285,6 +285,15 @@ def test_a_server_that_stops_at_an_unknown_message_is_still_read(tmp_path):
     with MCPClient([sys.executable, str(old)], timeout=10) as c:
         c.initialize()
         assert [t["name"] for t in c.list_tools()] == ["a"] and c.newer is None
+    # it may have more for newer clients, and nobody can tell: the certificate says so
+    cert = tmp_path / "cert.json"
+    main(["exfil-cert", "--mcp-command", shlex.join([sys.executable, str(old)]), "--out", str(cert)])
+    assert "no usable answer when asked in MCP 2026-07-28" in capsys.readouterr().out
+    assert json.loads(cert.read_text())["mcp_unanswered"] == ["2026-07-28"]
+    # a server that refuses has answered
+    main(["exfil-cert", "--mcp-command", OLD, "--out", str(cert)])
+    assert "no usable answer" not in capsys.readouterr().out
+    assert "mcp_unanswered" not in json.loads(cert.read_text())
 
 
 def test_a_newer_list_that_cannot_be_read_is_an_error(serve):

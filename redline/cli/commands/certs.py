@@ -24,6 +24,9 @@ def cmd_exfil_cert(a) -> int:
     if doc.get("mcp_versions"):
         print("  Tools: as the server lists them for MCP "
               + plain(" and ".join(v or "(no version given)" for v in doc["mcp_versions"])))
+    for version in doc.get("mcp_unanswered", []):
+        print(f"  Note : no usable answer when asked in MCP {version}, so a tool that the server "
+              "shows only to newer clients would be missing here")
     for path in doc["exfiltration_paths"]:
         shown = path["sink"][:5]
         for name in shown:

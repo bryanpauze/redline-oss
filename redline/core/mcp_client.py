@@ -231,6 +231,7 @@ class _Methods:
         self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
         self.newer: MCPClient | MCPHTTPClient | None = None   # see _ask_newer()
         self.newer_only: list[str] = []   # tools that only `newer` lists
+        self.newer_error = ""     # why it is not known whether there is a `newer`
         self._asked_newer = False
 
     def fresh(self) -> MCPClient | MCPHTTPClient:
@@ -272,7 +273,7 @@ class _Methods:
         res = self._request("server/discover", {})
         versions = res.get("supportedVersions")
         if not isinstance(versions, list) or STATELESS_VERSION not in versions:
-            raise MCPError("server/discover: the reply doesn't list that version")
+            raise MCPRefused("server/discover: the reply doesn't list that version")
         self.version = STATELESS_VERSION
         meta = res.get("_meta")
         self.server_info = _server_info(meta.get(META + "serverInfo")
@@ -288,8 +289,9 @@ class _Methods:
         try:
             other.start()
             other.discover()
-        except MCPError:    # it speaks only what it already told us
+        except MCPError as e:    # a refusal is an answer: it speaks only what it already told us
             other.close()
+            self.newer_error = "" if isinstance(e, MCPRefused) else str(e)
             return
         other.timeout = self.timeout
         self.newer = other

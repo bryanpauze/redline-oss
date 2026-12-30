@@ -93,7 +93,8 @@ def normalize_tools(raw: object) -> list[dict]:
 
 def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
                   private_in_context: bool = True, mitigations: list[str] | None = None,
-                  target: str = "agent", mcp_versions: list[str] | None = None) -> dict:
+                  target: str = "agent", mcp_versions: list[str] | None = None,
+                  mcp_unanswered: list[str] | None = None) -> dict:
     """Certify whether the tool graph can exfiltrate.
 
     untrusted_input: does any untrusted content enter the agent at all? Default True
@@ -112,6 +113,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         'human_approval_sinks'- every sink call requires human approval (cuts the sink leg)
     mcp_versions: the MCP versions the tools were listed in. A server may show a client of
         each version its own tools, so the certificate names them.
+    mcp_unanswered: the versions it was asked in without giving a usable answer.
     """
     mit = set(mitigations or [])
     unknown = mit - set(MITIGATIONS)
@@ -182,6 +184,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         "tool": {"name": "Redline", "version": __version__},
         "target": target,
         **({"mcp_versions": mcp_versions} if mcp_versions else {}),
+        **({"mcp_unanswered": mcp_unanswered} if mcp_unanswered else {}),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "status": status,
         "verdict": verdict,
@@ -208,9 +211,9 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     return sign_document(doc)
 
 
-def load_mcp_tools(endpoint: str, transport: str = "stdio") -> tuple[list[dict], str, list[str]]:
-    """The tools an MCP server lists, its name, and the MCP versions it listed them in."""
-    from .mcp_client import MCPClient, MCPHTTPClient
+def load_mcp_tools(endpoint: str, transport: str = "stdio") -> tuple[list[dict], dict]:
+    """The tools an MCP server lists, and what a certificate says about the server."""
+    from .mcp_client import STATELESS_VERSION, MCPClient, MCPHTTPClient
     client = (MCPHTTPClient(endpoint) if transport == "http" else MCPClient(endpoint))
     try:
         client.start()
@@ -222,9 +225,12 @@ def load_mcp_tools(endpoint: str, transport: str = "stdio") -> tuple[list[dict],
                                 "usable name, so it can't be certified")
     finally:
         client.close()
-    return tools, name, [client.version] + ([client.newer.version] if client.newer else [])
+    return tools, {
+        "target": name,
+        "mcp_versions": [client.version] + ([client.newer.version] if client.newer else []),
+        "mcp_unanswered": [STATELESS_VERSION] if client.newer_error else []}
 
 
 def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
-    tools, name, versions = load_mcp_tools(endpoint, transport)
-    return certify_graph(tools, target=name, mcp_versions=versions, **kw)
+    tools, server = load_mcp_tools(endpoint, transport)
+    return certify_graph(tools, **server, **kw)
