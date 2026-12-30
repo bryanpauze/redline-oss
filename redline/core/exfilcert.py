@@ -56,6 +56,41 @@ def _witnesses(tools: list[dict], role: str) -> list[str]:
     return sorted(t["name"] for t in tools if role in t.get("_roles", []))
 
 
+class ToolListError(ValueError):
+    """The input isn't a tool list the certificate can vouch for."""
+
+
+def normalize_tools(raw: object) -> list[dict]:
+    """Accept the shapes tool lists come in, and refuse to guess about the rest.
+
+    A list, an MCP tools/list result, or OpenAI-style {"type": "function", "function":
+    {...}} entries. Anything that would be silently skipped is an error: a certificate
+    must cover every tool the agent has."""
+    if isinstance(raw, dict):
+        inner = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+        raw = inner.get("tools") if isinstance(inner, dict) else None
+        if raw is None:
+            raise ToolListError('expected a JSON list of tools or {"tools": [...]}')
+    if not isinstance(raw, list):
+        raise ToolListError('expected a JSON list of tools or {"tools": [...]}')
+    if not raw:
+        raise ToolListError("the tool list is empty, so there is nothing to certify")
+    out = []
+    for i, t in enumerate(raw):
+        if isinstance(t, dict) and isinstance(t.get("function"), dict):
+            t = {**{k: v for k, v in t.items() if k == "redline_roles"}, **t["function"]}
+        if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t["name"].strip():
+            raise ToolListError(f"tool {i + 1} has no name, so it can't be certified")
+        if "inputSchema" not in t and "input_schema" not in t and "parameters" in t:
+            t = {**t, "inputSchema": t["parameters"]}
+        roles = t.get("redline_roles")
+        if roles is not None and (not isinstance(roles, list) or set(roles) - set(ALL_ROLES)):
+            raise ToolListError(f"tool '{t['name']}': redline_roles must be a list of "
+                                + ", ".join(ALL_ROLES))
+        out.append(dict(t))
+    return out
+
+
 def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
                   private_in_context: bool = True, mitigations: list[str] | None = None,
                   target: str = "agent") -> dict:
@@ -77,9 +112,11 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         'human_approval_sinks'- every sink call requires human approval (cuts the sink leg)
     """
     mit = set(mitigations or [])
-    # work on copies (never mutate the caller's tool list) and skip malformed entries
-    tools = [dict(t, name=str(t["name"])) for t in tools
-             if isinstance(t, dict) and t.get("name") not in (None, "")]
+    unknown = mit - set(MITIGATIONS)
+    if unknown:
+        raise ToolListError(f"unknown mitigation {sorted(unknown)[0]!r}; choose from "
+                            + ", ".join(MITIGATIONS))
+    tools = normalize_tools(tools)      # copies: never mutate the caller's list
     for t in tools:
         t["_roles"], t["_why"] = _label(t)
 
@@ -168,7 +205,10 @@ def _load_tools_mcp(endpoint: str, transport: str) -> tuple[list[dict], str]:
         client.start()
         client.initialize()
         name = "mcp:" + (client.server_info.get("name") or "server")
-        tools = [t for t in (client.list_tools() or []) if isinstance(t, dict) and t.get("name")]
+        tools = client.list_tools()
+        if client.skipped_tools:
+            raise ToolListError(f"the server listed {client.skipped_tools} tool(s) with no "
+                                "usable name, so it can't be certified")
     finally:
         client.close()
     return tools, name

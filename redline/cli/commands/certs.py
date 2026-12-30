@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sys
 
 from ..shared import write_json
 
@@ -16,18 +15,13 @@ def cmd_exfil_cert(a) -> int:
     from ...core.exfilcert import certify_graph, certify_mcp
     if a.tools:
         with open(a.tools) as f:
-            tools = json.load(f)
-        if isinstance(tools, dict):   # accept an MCP tools/list result too
-            tools = tools.get("tools", [])
-        if not isinstance(tools, list):
-            sys.exit("error: --tools must be a JSON list of tools (or {\"tools\": [...]})")
-        doc = certify_graph(tools, mitigations=a.mitigation)
+            doc = certify_graph(json.load(f), mitigations=a.mitigation)
     elif a.mcp_url:
         doc = certify_mcp(a.mcp_url, "http", mitigations=a.mitigation)
     elif a.mcp_command:
         doc = certify_mcp(a.mcp_command, "stdio", mitigations=a.mitigation)
     else:
-        sys.exit("error: pass --tools, --mcp-command, or --mcp-url")
+        raise ValueError("pass --tools, --mcp-command, or --mcp-url")
     signed = (doc.get("signature") or {}).get("signed")
     print(f"\n  Exfiltration certificate for {doc['target']}  "
           + ("(signed, HMAC-SHA256)" if signed else "(UNSIGNED: set REDLINE_AUDIT_KEY to sign)"))
@@ -56,14 +50,15 @@ def cmd_verify_evidence(a) -> int:
 
 
 def register(sub) -> None:
+    from ...core.exfilcert import MITIGATIONS
     xc = sub.add_parser("exfil-cert", help="prove (soundly) whether an agent's tool graph "
                                            "can exfiltrate the lethal trifecta")
     xc.add_argument("--mcp-command", default=None)
     xc.add_argument("--mcp-url", default=None)
     xc.add_argument("--tools", default=None, help="tool-list JSON instead of a live MCP server")
     xc.add_argument("--mitigation", action="append", default=[],
-                    help="declared control: egress_allowlist, quarantine, human_approval_sinks, "
-                         "no_untrusted_input, no_private_data")
+                    choices=sorted(MITIGATIONS),
+                    help="a control you have in place (taken on your word, not checked)")
     xc.add_argument("--out", default=None)
     xc.set_defaults(func=cmd_exfil_cert)
 

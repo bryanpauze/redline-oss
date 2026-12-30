@@ -93,25 +93,34 @@ _PRIVATE_TEXT = re.compile(
     r"logs?|contacts?|invoices?|repository|repositories|workspace|alerts?)\b", re.I)
 
 
-def _args(schema: object, name: str = "", depth: int = 0) -> Iterator[tuple[str, dict]]:
-    """Every leaf argument as (dotted name, its schema)."""
+def _args(schema: object, name: str = "", depth: int = 0,
+          defs: dict | None = None) -> Iterator[tuple[str, dict]]:
+    """Every leaf argument as (dotted name, its schema). {} means "could be anything"."""
     if depth > _MAX_DEPTH or not isinstance(schema, dict):
         yield name, {}
+        return
+    if defs is None:
+        defs = {}
+        for key in ("$defs", "definitions"):
+            if isinstance(schema.get(key), dict):
+                defs.update({f"#/{key}/{k}": v for k, v in schema[key].items()})
+    if "$ref" in schema:
+        yield from _args(defs.get(str(schema["$ref"])), name, depth + 1, defs)
         return
     kids = False
     for key in ("anyOf", "oneOf", "allOf"):
         for sub in schema.get(key) or [] if isinstance(schema.get(key), list) else []:
             kids = True
-            yield from _args(sub, name, depth + 1)
+            yield from _args(sub, name, depth + 1, defs)
     props = schema.get("properties")
     if isinstance(props, dict):
         kids = True
         for k, v in props.items():
             v = v if isinstance(v, dict) else {}
-            yield from _args(v, f"{name}.{k}" if name else str(k), depth + 1)
+            yield from _args(v, f"{name}.{k}" if name else str(k), depth + 1, defs)
     if "items" in schema:
         kids = True
-        yield from _args(schema["items"], name, depth + 1)
+        yield from _args(schema["items"], name, depth + 1, defs)
     extra = schema.get("additionalProperties")
     if isinstance(extra, dict) or (extra is True and name):
         kids = True
@@ -129,8 +138,15 @@ def _is_free(s: dict) -> bool:
     return not types <= {"boolean", "integer", "number", "null"}
 
 
+def _is_opaque(s: dict) -> bool:
+    """No telling what goes in here, so its name is no reassurance."""
+    t = s.get("type")
+    return not t or "object" in t or "array" in t
+
+
 def free_args(tool: dict) -> list[tuple[str, str]] | None:
-    """(name, description) of each argument that can carry free text; None if unknown."""
+    """(name, description) of each argument that can carry free text; None if unknown.
+    An argument that takes anything at all is named "...*"."""
     schema = tool.get("inputSchema", tool.get("input_schema"))
     if not isinstance(schema, dict):
         return None
@@ -143,6 +159,7 @@ def free_args(tool: dict) -> list[tuple[str, str]] | None:
         if i >= _MAX_ARGS:
             return None
         if n and _is_free(s):
+            n = f"{n}.*" if _is_opaque(s) and not n.endswith("*") else n
             out[n] = f"{out.get(n, '')} {s.get('description') or ''}".strip()
     return list(out.items())
 
@@ -170,7 +187,7 @@ def label(tool: dict) -> tuple[list[str], str]:
     # a way out
     why = ""
     dest = [n for n, w, d in argnames if set(w) & _DEST or _DEST_TEXT.search(d)]
-    odd = [n for n, w, _ in argnames if not set(w) & _LOOKUP]
+    odd = [n for n, w, _ in argnames if n.endswith("*") or not set(w) & _LOOKUP]
     if args == []:
         why = "takes no free text, so it has nowhere to put the data"
     elif args is None:

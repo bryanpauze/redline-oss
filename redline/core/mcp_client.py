@@ -21,6 +21,7 @@ import urllib.request
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_LINE_BYTES = 8 * 1024 * 1024      # one JSON-RPC message
+MAX_TOOL_PAGES = 200                  # tools/list pages before we call the server hostile
 MAX_STREAM_BYTES = 32 * 1024 * 1024   # everything read for one SSE response
 
 
@@ -56,15 +57,37 @@ def _server_info(res: dict) -> dict:
     return {**info, "name": name if isinstance(name, str) else ""}
 
 
-def _sanitize_tools(res: dict) -> list[dict]:
+def _all_tools(fetch) -> tuple[list[dict], int]:
+    """Every page of tools/list, plus how many entries were too malformed to keep."""
+    tools: list[dict] = []
+    skipped = 0
+    cursor = None
+    seen = set()
+    for _ in range(MAX_TOOL_PAGES):
+        res = fetch({"cursor": cursor} if cursor else {}) or {}
+        page, bad = _sanitize_tools(res)
+        tools += page
+        skipped += bad
+        cursor = res.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return tools, skipped
+        if cursor in seen:
+            raise MCPError("tools/list: the server repeats the same page")
+        seen.add(cursor)
+    raise MCPError(f"tools/list: more than {MAX_TOOL_PAGES} pages")
+
+
+def _sanitize_tools(res: dict) -> tuple[list[dict], int]:
     """Keep only well-formed tool entries, with every field the scanner reads coerced
-    to the type it expects."""
+    to the type it expects. Also returns how many entries were dropped."""
     raw = res.get("tools")
     if not isinstance(raw, list):
-        return []
+        return [], 0
     out = []
+    skipped = 0
     for t in raw:
         if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t["name"]:
+            skipped += 1
             continue
         desc = t.get("description")
         schema = t.get("inputSchema")
@@ -72,7 +95,7 @@ def _sanitize_tools(res: dict) -> list[dict]:
         out.append({**t, "description": desc if isinstance(desc, str) else "",
                     "inputSchema": schema if isinstance(schema, dict) else {},
                     "annotations": ann if isinstance(ann, dict) else {}})
-    return out
+    return out, skipped
 
 
 class MCPClient:
@@ -91,6 +114,7 @@ class MCPClient:
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
         self._id = 0
+        self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
         self.server_info: dict = {}
 
     # -- lifecycle --
@@ -223,7 +247,8 @@ class MCPClient:
         return res
 
     def list_tools(self) -> list[dict]:
-        return _sanitize_tools(self._rpc("tools/list", {}))
+        tools, self.skipped_tools = _all_tools(lambda p: self._rpc("tools/list", p))
+        return tools
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         return self._rpc("tools/call", {"name": name, "arguments": arguments})
@@ -266,6 +291,7 @@ class MCPHTTPClient:
         self.session_id: str | None = None
         self.server_info: dict = {}
         self._id = 0
+        self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
         self._opener = urllib.request.build_opener(_NoRedirect)
 
     @property
@@ -383,8 +409,9 @@ class MCPHTTPClient:
         return res
 
     def list_tools(self) -> list[dict]:
-        return _sanitize_tools(self._post({"jsonrpc": "2.0", "id": self._next(),
-                                           "method": "tools/list", "params": {}}) or {})
+        tools, self.skipped_tools = _all_tools(lambda p: self._post(
+            {"jsonrpc": "2.0", "id": self._next(), "method": "tools/list", "params": p}))
+        return tools
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         return self._post({"jsonrpc": "2.0", "id": self._next(), "method": "tools/call",

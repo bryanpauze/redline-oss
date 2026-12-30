@@ -93,8 +93,8 @@ def test_exfil_cert_is_sound_on_identifier_names_and_unknown_tools():
 
 
 def test_exfil_cert_declared_roles_and_input_not_mutated():
-    tools = [{"name": "get_weather", "redline_roles": ["untrusted_ingress"]}, {"bad": 1}, "x"]
-    doc = certify_graph(tools)  # type: ignore[arg-type]
+    tools = [{"name": "get_weather", "redline_roles": ["untrusted_ingress"]}]
+    doc = certify_graph(tools)
     assert doc["status"] == "no_exfiltration_path"
     assert "_roles" not in tools[0]
 

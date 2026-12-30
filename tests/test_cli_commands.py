@@ -13,6 +13,8 @@ import json
 import os
 import tempfile
 
+import pytest
+
 from redline.cli import main
 
 
@@ -82,8 +84,8 @@ def test_exfil_cert_trifecta_exits_1_and_writes():
 
 
 def test_exfil_cert_requires_an_input():
-    code, _ = _run(["exfil-cert"])
-    assert isinstance(code, str) and "pass --tools" in code
+    with pytest.raises(ValueError, match="pass --tools"):
+        _run(["exfil-cert"])
 
 
 def test_verify_evidence_rejects_unsigned():
