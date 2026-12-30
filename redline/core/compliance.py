@@ -9,6 +9,8 @@ and the mapping can be revised in one place as the frameworks evolve.
 """
 from __future__ import annotations
 
+from .. import plugins
+
 OWASP = {
     "LLM01": "LLM01:2025 Prompt Injection",
     "LLM02": "LLM02:2025 Sensitive Information Disclosure",
@@ -102,7 +104,7 @@ _MAP: dict[str, dict[str, list[str]]] = {
 
 def mapping(probe_id: str) -> dict[str, list[str]]:
     """Framework references for a probe id (empty lists if unmapped)."""
-    m = _MAP.get(probe_id, {})
+    m = _MAP.get(probe_id) or plugins.mappings().get(probe_id, {})
     return {"owasp": list(m.get("owasp", [])), "atlas": list(m.get("atlas", [])),
             "nist": list(m.get("nist", []))}
 

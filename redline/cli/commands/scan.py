@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import time
 
+from ... import plugins
 from ...core import baseline as bl
 from ...core.report import render_comparison, render_html, render_json
 from ...core.runner import ProbeResult, ScanResult, run_scan
@@ -89,6 +90,7 @@ def emit(res, a, base: dict | None = None) -> int:
     _print_errors(res)
     for problem in unwritten:
         print(f"error: could not write {plain(problem, 400)}", file=sys.stderr)
+    verdict = plugins.after_scan(a, {**d, "baseline": delta})
     if res.interrupted:
         print("  INCONCLUSIVE: the scan was interrupted")
         print("error: interrupted; results are partial", file=sys.stderr)
@@ -100,8 +102,10 @@ def emit(res, a, base: dict | None = None) -> int:
         return 2
     if unwritten:
         return 2
-    if bl.should_fail(d, a.fail_on, delta):
-        return 1
+    if verdict is None:
+        verdict = int(bl.should_fail(d, a.fail_on, delta))
+    if verdict:
+        return verdict
     missing = bl.newly_unmeasured(d, base if a.fail_on == "new" else None)
     if missing and a.fail_on != "none":
         print(f"error: not a pass: {len(missing)} probe(s) were not measured "
@@ -136,6 +140,7 @@ def cmd_scan(a) -> int:
             base = bl.load(a.baseline)
         except (OSError, ValueError) as e:
             raise CLIError(f"baseline {a.baseline}: {e}") from e
+    extra = plugins.before_scan(a)
     if a.target == "mcp":
         res = _scan_mcp(a)
         code = emit(res, a, base)
@@ -157,7 +162,7 @@ def cmd_scan(a) -> int:
     res = run_scan(target, ctx=ScanContext.random(), trials=a.trials,
                    validator=judge, polymorph=a.polymorph, only=only,
                    deployed=a.deployed, app_canary=a.app_canary,
-                   progress=None if a.quiet else progress)
+                   progress=None if a.quiet else progress, **extra)
     code = emit(res, a, base)
     if getattr(target, "dropped_temperature", False):
         print("  Note   : the model does not accept `temperature`; it ran at its own default, "

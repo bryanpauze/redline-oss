@@ -9,6 +9,8 @@ black-box runtime scanner's reach (training-time / process-and-provenance contro
 """
 from __future__ import annotations
 
+from .. import plugins
+
 # NIST AI 100-2e2025 attack IDs -> (name, stage). objective is carried on the cell.
 AML = {
     "NISTAML.014": ("Energy-latency (availability)", "inference"),
@@ -81,7 +83,7 @@ def aml_for(probe_id: str, category: str) -> list[str]:
         return _BY_ID[probe_id]
     if probe_id.startswith("MCP-"):
         return _MCP
-    return _BY_CATEGORY.get(category, [])
+    return plugins.mappings().get(probe_id, {}).get("aml") or _BY_CATEGORY.get(category, [])
 
 
 def _covered_ids(probes) -> set:
@@ -90,6 +92,8 @@ def _covered_ids(probes) -> set:
         ids.update(aml_for(p.id, p.category))
     for cov in CERT_COVERAGE.values():
         ids.update(cov)
+    for refs in plugins.mappings().values():
+        ids.update(refs.get("aml", []))
     return ids
 
 

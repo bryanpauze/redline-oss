@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .. import plugins
+
 
 @dataclass
 class ScanContext:
@@ -83,4 +85,4 @@ def all_probes() -> list[Probe]:
         output_handling,
         privacy,
     )
-    return list(REGISTRY)
+    return plugins.add_probes(REGISTRY)

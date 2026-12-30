@@ -62,13 +62,15 @@ def _clean_exit_on_signals():
 
 def _run(argv) -> int:
     """Parse and dispatch. Exit 1 only ever means findings: every failure is a 2."""
-    from .. import __version__
+    from .. import __version__, plugins
+    addons = ", ".join(plugins.installed())
     ap = argparse.ArgumentParser(prog="redline", description=__doc__)
-    ap.add_argument("--version", action="version", version=f"redline {__version__}")
+    ap.add_argument("--version", action="version", version=f"redline {__version__}"
+                    + (f" (add-ons: {addons})" if addons else ""))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for register in REGISTRARS:
-        register(sub)
     try:
+        for register in REGISTRARS:
+            register(sub)
         a = ap.parse_args(argv)
         code = a.func(a)
         if sys.stdout:
