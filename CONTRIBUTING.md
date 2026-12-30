@@ -55,7 +55,7 @@ that every probe is mapped.
    date the entry in `CHANGELOG.md`.
 2. Merge to `main`, then push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. The release workflow runs CI, builds and tries the package, then creates the GitHub
-   release. It stops if the tag and version differ.
+   release, with the changelog entry as its notes. It stops if the tag and version differ.
 
 Publishing to PyPI is off until someone sets it up once: on PyPI, add a trusted publisher
 for this repository (project `redline-oss`, workflow `release.yml`, environment `pypi`);

@@ -21,6 +21,7 @@ jobs:
           V=$(python -c "import redline; print(redline.__version__)")
           T="${GITHUB_REF_NAME#v}"
           test "$V" = "$T" || { echo "tag $T != version $V"; exit 1; }
+          grep -qF "## [$T]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $T"; exit 1; }
       - run: pip install build twine && python -m build && twine check --strict dist/*
       - name: Install the wheel and run it
         run: |
@@ -37,11 +38,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: dist
           path: dist
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+      - name: Publish, with this version's part of the changelog as the notes
+        run: |
+          # GitHub shows every line break in a release's notes, so wrapped lines are joined
+          awk -v v="[${GITHUB_REF_NAME#v}]" '
+            /^## \[/ {on = index($0, v); next}
+            on {sub(/^ +/, ""); printf "%s%s", (/^(- |#|$)/ || fresh ? "\n" : " "), $0; fresh = /^(#|$)/}
+          ' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
