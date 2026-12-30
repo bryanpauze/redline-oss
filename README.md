@@ -98,6 +98,17 @@ Redline reaches MCP servers over stdio and Streamable HTTP, in every version of 
 
 Scanning an MCP server calls some of its tools. Redline picks only tools that look read-only from their name, description and arguments. That is a judgement, not a proof, so scan a server you can afford to have called, or a test copy.
 
+Redline also reads the text a server gives a model: its instructions, its prompts, and what it says about its tools and resources. It does not read the contents of resources.
+
+Scanning a server over stdio (`--command`) starts that server's code on your machine, with your permissions. To scan an npm server you don't trust, start it in a container, where it can't see your files:
+
+```bash
+docker pull node:22-slim     # first, so the scan doesn't time out on the download
+redline scan --target mcp --command "docker run --rm -i node:22-slim npx -y your-mcp-server"
+```
+
+The container can still use the network. Redline can't measure there whether a tool sends data out (MCP-05), because the server can't reach the listener on your machine.
+
 Every probe carries a mapping to the OWASP Top 10 for LLM Applications (2025 ids, with the 2026 id next to them), MITRE ATLAS (release 2026.12), and NIST AI RMF.
 
 ## Check whether an agent's tools can leak data
