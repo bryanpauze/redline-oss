@@ -7,8 +7,9 @@ Streamable-HTTP endpoint and reads either a JSON body or a text/event-stream (SS
 reply, so hosted scanning can reach a remote MCP server with no local process.
 
 MCP up to 2025-11-25 opens with a handshake. MCP 2026-07-28 has none: every request
-says which version it speaks and who is asking. We try the handshake first, and a
-server that turns it down is asked the new way.
+says which version it speaks and who is asking. We try the handshake first. A server that turns
+it down is asked the new way, and so is one that takes it: a server may speak both and show
+each kind of client its own tools.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from .. import __version__
 
 PROTOCOL_VERSION = "2025-11-25"       # offered in the handshake; servers answer with their own
 STATELESS_VERSION = "2026-07-28"
+NEWER_TIMEOUT = 10.0                  # for a server that took the handshake to answer without one
 META = "io.modelcontextprotocol/"     # the prefix of MCP's own keys in `_meta`
 CLIENT_INFO = {"name": "redline", "version": __version__}
 MAX_LINE_BYTES = 8 * 1024 * 1024      # one JSON-RPC message
@@ -220,11 +222,20 @@ def _sanitize_tools(res: dict) -> tuple[list[dict], int]:
 class _Methods:
     """The MCP methods, the same over both transports."""
 
+    timeout: float
+
     def __init__(self) -> None:
-        self.stateless = False    # set once the server turned down the handshake
-        self.version = ""         # what the server chose in the handshake
+        self.stateless = False    # asked without a handshake, as in MCP 2026-07-28
+        self.version = ""         # what the server chose
         self.server_info: dict = {}
         self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
+        self.newer: MCPClient | MCPHTTPClient | None = None   # see _ask_newer()
+        self.newer_only: list[str] = []   # tools that only `newer` lists
+        self._asked_newer = False
+
+    def fresh(self) -> MCPClient | MCPHTTPClient:
+        """A new connection to the same server, not started yet."""
+        raise NotImplementedError
 
     def _rpc(self, method: str, params: dict) -> dict:
         raise NotImplementedError
@@ -243,34 +254,62 @@ class _Methods:
         try:
             res = self._request("initialize", {"protocolVersion": PROTOCOL_VERSION,
                                                "capabilities": {}, "clientInfo": CLIENT_INFO})
-        except MCPRefused as e:
-            return self._discover(e)
+        except MCPRefused as refusal:
+            try:
+                return self.discover()
+            except MCPError as e:
+                raise MCPError(f"{refusal}. Asking the way MCP {STATELESS_VERSION} does failed "
+                               f"too: {e}") from None
         self.server_info = _server_info(res.get("serverInfo"))
         version = res.get("protocolVersion")
         self.version = version if isinstance(version, str) else ""
         self._notify("notifications/initialized")
         return res
 
-    def _discover(self, refusal: MCPRefused) -> dict:
+    def discover(self) -> dict:
+        """Open the way MCP 2026-07-28 does, without a handshake."""
         self.stateless = True
-        try:
-            res = self._request("server/discover", {})
-            versions = res.get("supportedVersions")
-            if not isinstance(versions, list) or STATELESS_VERSION not in versions:
-                raise MCPError("server/discover: the reply doesn't list that version")
-        except MCPError as e:
-            raise MCPError(f"{refusal}. Asking the way MCP {STATELESS_VERSION} does failed too: "
-                           f"{e}") from None
+        res = self._request("server/discover", {})
+        versions = res.get("supportedVersions")
+        if not isinstance(versions, list) or STATELESS_VERSION not in versions:
+            raise MCPError("server/discover: the reply doesn't list that version")
+        self.version = STATELESS_VERSION
         meta = res.get("_meta")
         self.server_info = _server_info(meta.get(META + "serverInfo")
                                         if isinstance(meta, dict) else None)
         return res
 
+    def _ask_newer(self) -> None:
+        """A server that took the handshake may speak MCP 2026-07-28 too. On stdio the handshake
+        holds for the whole process, so asking takes a new one."""
+        self._asked_newer = True
+        other = self.fresh()
+        other.timeout = min(self.timeout, NEWER_TIMEOUT)
+        try:
+            other.start()
+            other.discover()
+        except MCPError:    # it speaks only what it already told us
+            other.close()
+            return
+        other.timeout = self.timeout
+        self.newer = other
+
     def list_tools(self) -> list[dict]:
+        """Every tool the server shows, to older clients or to newer ones: an agent can be
+        either. A tool with two definitions is listed twice."""
         tools, self.skipped_tools = _all_tools(lambda p: self._request("tools/list", p))
+        if not (self.stateless or self._asked_newer):
+            self._ask_newer()
+        if self.newer:
+            known = {t["name"] for t in tools}
+            tools += [t for t in self.newer.list_tools() if t not in tools]
+            self.newer_only = sorted({t["name"] for t in tools} - known)
+            self.skipped_tools = max(self.skipped_tools, self.newer.skipped_tools)
         return tools
 
     def call_tool(self, name: str, arguments: dict) -> dict:
+        if self.newer and name in self.newer_only:
+            return self.newer.call_tool(name, arguments)
         return self._request("tools/call", {"name": name, "arguments": arguments})
 
     @staticmethod
@@ -295,6 +334,10 @@ class MCPClient(_Methods):
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
         self._id = 0
+
+    def fresh(self) -> MCPClient:
+        return MCPClient(self.command, env=self.env, cwd=self.cwd, timeout=self.timeout,
+                         wall_clock=self.wall_clock)
 
     # -- lifecycle --
     def start(self):
@@ -324,6 +367,8 @@ class MCPClient(_Methods):
             self.proc.terminate()
 
     def close(self):
+        if self.newer:
+            self.newer.close()
         if not self.proc:
             return
         try:
@@ -458,6 +503,9 @@ class MCPHTTPClient(_Methods):
     @property
     def name(self) -> str:
         return self.url
+
+    def fresh(self) -> MCPHTTPClient:
+        return MCPHTTPClient(self.url, headers=self.headers, timeout=self.timeout)
 
     def start(self):
         scheme = urllib.parse.urlsplit(self.url).scheme.lower()

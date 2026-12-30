@@ -21,6 +21,9 @@ def cmd_exfil_cert(a) -> int:
     print(f"\n  Exfiltration certificate for {doc['target']}  "
           + ("(signed, HMAC-SHA256)" if signed else "(UNSIGNED: set REDLINE_AUDIT_KEY to sign)"))
     print(f"  VERDICT: {doc['status'].upper()}\n  {doc['verdict']}")
+    if doc.get("mcp_versions"):
+        print("  Tools: as the server lists them for MCP "
+              + plain(" and ".join(v or "(no version given)" for v in doc["mcp_versions"])))
     for path in doc["exfiltration_paths"]:
         shown = path["sink"][:5]
         for name in shown:

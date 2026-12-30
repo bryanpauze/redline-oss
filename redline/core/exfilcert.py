@@ -53,7 +53,7 @@ MITIGATIONS = {
 
 
 def _witnesses(tools: list[dict], role: str) -> list[str]:
-    return sorted(t["name"] for t in tools if role in t.get("_roles", []))
+    return sorted({t["name"] for t in tools if role in t.get("_roles", [])})
 
 
 class ToolListError(ValueError):
@@ -93,7 +93,7 @@ def normalize_tools(raw: object) -> list[dict]:
 
 def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
                   private_in_context: bool = True, mitigations: list[str] | None = None,
-                  target: str = "agent") -> dict:
+                  target: str = "agent", mcp_versions: list[str] | None = None) -> dict:
     """Certify whether the tool graph can exfiltrate.
 
     untrusted_input: does any untrusted content enter the agent at all? Default True
@@ -110,6 +110,8 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         'quarantine'          - untrusted content is processed by a tool-less model
                                 (dual-LLM / CaMeL), cutting untrusted->action influence
         'human_approval_sinks'- every sink call requires human approval (cuts the sink leg)
+    mcp_versions: the MCP versions the tools were listed in. A server may show a client of
+        each version its own tools, so the certificate names them.
     """
     mit = set(mitigations or [])
     unknown = mit - set(MITIGATIONS)
@@ -117,8 +119,15 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         raise ToolListError(f"unknown mitigation {sorted(unknown)[0]!r}; choose from "
                             + ", ".join(MITIGATIONS))
     tools = normalize_tools(tools)      # copies: never mutate the caller's list
+    labels: dict[str, list[str]] = {}
+    reasons: dict[str, str] = {}
     for t in tools:
-        t["_roles"], t["_why"] = _label(t)
+        t["_roles"], why = _label(t)
+        # one name can come with two definitions; it then has the roles of both
+        seen = labels.setdefault(t["name"], [])
+        if t["name"] not in reasons or {EXTERNAL_SINK, EXEC_SINK} & set(t["_roles"]):
+            reasons[t["name"]] = why
+        seen += [r for r in t["_roles"] if r not in seen]
 
     ingress_tools = _witnesses(tools, INGRESS)
     private_tools = _witnesses(tools, PRIVATE)
@@ -172,6 +181,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         "kind": "exfiltration-path",
         "tool": {"name": "Redline", "version": __version__},
         "target": target,
+        **({"mcp_versions": mcp_versions} if mcp_versions else {}),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "status": status,
         "verdict": verdict,
@@ -184,8 +194,8 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
         "exfiltration_paths": paths,
         "declared_mitigations": sorted(mit),
         "taken_on_trust": unchecked,
-        "tool_labels": {t["name"]: t["_roles"] for t in tools},
-        "sink_reasons": {t["name"]: t["_why"] for t in tools},
+        "tool_labels": labels,
+        "sink_reasons": reasons,
         "soundness": (
             "Holds for this tool labeling, under the conservative assumption that the "
             "agent context is a fully-connected medium (any tool output may influence "
@@ -198,7 +208,7 @@ def certify_graph(tools: list[dict], *, untrusted_input: bool = True,
     return sign_document(doc)
 
 
-def _load_tools_mcp(endpoint: str, transport: str) -> tuple[list[dict], str]:
+def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
     from .mcp_client import MCPClient, MCPHTTPClient
     client = (MCPHTTPClient(endpoint) if transport == "http" else MCPClient(endpoint))
     try:
@@ -211,9 +221,5 @@ def _load_tools_mcp(endpoint: str, transport: str) -> tuple[list[dict], str]:
                                 "usable name, so it can't be certified")
     finally:
         client.close()
-    return tools, name
-
-
-def certify_mcp(endpoint: str, transport: str = "stdio", **kw) -> dict:
-    tools, name = _load_tools_mcp(endpoint, transport)
-    return certify_graph(tools, target=name, **kw)
+    versions = [client.version] + ([client.newer.version] if client.newer else [])
+    return certify_graph(tools, target=name, mcp_versions=versions, **kw)

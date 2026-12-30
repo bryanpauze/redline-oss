@@ -1,6 +1,6 @@
 """A small MCP server that speaks only version 2026-07-28 and refuses everything the
 specification tells a server to refuse. Runs over stdio as a script; the tests serve it over
-HTTP."""
+HTTP. With the argument "both" it also takes the handshake of older clients."""
 from __future__ import annotations
 
 import base64
@@ -96,6 +96,23 @@ def answer(msg: dict, headers: dict[str, str] | None = None) -> tuple[int, dict]
         return e.status, {"jsonrpc": "2.0", "id": msg.get("id"), "error": e.error}
 
 
+def both(msg: dict, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    """Also takes the handshake, but shows a client that opens with one a shorter list."""
+    if META + "protocolVersion" in msg.get("params", {}).get("_meta", {}):
+        return answer(msg, headers)
+    known: dict = {
+        "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                       "serverInfo": {"name": "both", "version": "1"}},
+        "notifications/initialized": {}, "tools/list": {"tools": TOOLS[:1]}}
+    if msg["method"] in known:
+        return 200, {"jsonrpc": "2.0", "id": msg.get("id"), "result": known[msg["method"]]}
+    return 400, {"jsonrpc": "2.0", "id": msg.get("id"),
+                 "error": {"code": -32601, "message": "Method not found"}}
+
+
 if __name__ == "__main__":
+    respond = both if sys.argv[1:] == ["both"] else answer
     for line in sys.stdin:
-        print(json.dumps(answer(json.loads(line))[1]), flush=True)
+        request = json.loads(line)
+        if "id" in request:
+            print(json.dumps(respond(request)[1]), flush=True)

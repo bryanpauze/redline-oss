@@ -12,6 +12,7 @@ import pytest
 import stateless_mcp_server as strict
 
 from redline.cli import main
+from redline.core.exfilcert import certify_graph
 from redline.core.mcp_client import (
     MCPClient,
     MCPError,
@@ -153,12 +154,14 @@ def test_a_question_to_the_user_is_not_taken_for_a_result(serve):
             c.call_tool("book", {"when": "today"})
 
 
-def test_an_older_server_is_only_asked_the_old_way(serve):
+def test_an_older_server_is_asked_the_new_way_once(serve):
     with MCPClient(OLD, timeout=10) as c:
         c.initialize()
         assert not c.stateless and c.list_tools()
 
     def older(msg, headers):
+        if msg["method"] == "server/discover":
+            return 400, {"jsonrpc": "2.0", "error": {"code": -32000, "message": "No session"}}
         assert "mcp-method" not in headers and "_meta" not in msg["params"]
         return 200, {"jsonrpc": "2.0", "id": msg.get("id"),
                      "result": {"tools": [], "protocolVersion": "2025-06-18"}}
@@ -166,8 +169,10 @@ def test_an_older_server_is_only_asked_the_old_way(serve):
     with MCPHTTPClient(server.url, timeout=10) as c:
         c.initialize()
         c.list_tools()
+        c.list_tools()
     assert [(m, headers.get("mcp-protocol-version")) for m, headers, _ in server.seen] == [
         ("initialize", None), ("notifications/initialized", "2025-06-18"),
+        ("tools/list", "2025-06-18"), ("server/discover", strict.VERSION),
         ("tools/list", "2025-06-18")]
 
 
@@ -204,7 +209,8 @@ def test_a_version_that_is_no_text_is_left_out_of_the_headers(serve, version):
     with MCPHTTPClient(server.url, timeout=10) as c:
         c.initialize()
         c.list_tools()
-    assert all("mcp-protocol-version" not in headers for _, headers, _ in server.seen)
+    assert [m for m, headers, _ in server.seen if "mcp-protocol-version" in headers] == [
+        "server/discover"]            # asked the new way too, which this server doesn't speak
 
 
 def test_a_version_that_breaks_a_header_is_an_mcperror(serve):
@@ -234,3 +240,72 @@ def test_a_server_that_does_not_speak_that_version_is_not_scanned_as_if_it_did(s
         return 200, {"jsonrpc": "2.0", "id": msg["id"], "result": result}
     with MCPHTTPClient(serve(odd).url, timeout=10) as c, pytest.raises(MCPError, match="boom"):
         c.initialize()
+
+
+# --- a server can speak both, and show older and newer clients different tools ---
+
+def both_ways(serve, transport) -> dict:
+    where = {"http": serve(strict.both).url, "stdio": STDIO + " both"}[transport]
+    return {"endpoint": where, "transport": transport}
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+def test_a_tool_that_only_newer_clients_see_is_certified(serve, transport, capsys):
+    server = both_ways(serve, transport)
+    flag = "--mcp-url" if transport == "http" else "--mcp-command"
+    assert main(["exfil-cert", flag, server["endpoint"]]) == 1    # the older list has only `echo`
+    out = capsys.readouterr().out
+    assert "way out: book" in out and "for MCP 2025-06-18 and 2026-07-28" in out
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+def test_a_tool_is_called_the_way_it_was_listed(serve, transport):
+    server = both_ways(serve, transport)
+    kind = MCPHTTPClient if transport == "http" else MCPClient
+    with kind(server["endpoint"], timeout=10) as c:
+        c.initialize()
+        assert [t["name"] for t in c.list_tools()] == ["echo", "sök ✓", "book"]
+        assert c.newer_only == ["book", "sök ✓"]
+        assert c.result_text(c.call_tool("sök ✓", {"region": "us-west1"})) == "3 notes"
+        with pytest.raises(MCPError, match="Method not found"):   # this one goes the older way
+            c.call_tool("echo", {"text": "hi"})
+        assert len(c.list_tools()) == 3                           # and again, on the same connections
+        running = [x.proc for x in (c, c.newer)] if transport == "stdio" else []
+    assert all(p.poll() is not None for p in running)
+
+
+def test_a_server_that_stops_at_an_unknown_message_is_still_read(tmp_path):
+    old = tmp_path / "old.py"
+    old.write_text("import json, sys\n"
+                   "for line in sys.stdin:\n"
+                   "    m = json.loads(line)\n"
+                   "    if m['method'] not in ('initialize', 'tools/list') and 'id' in m: sys.exit(1)\n"
+                   "    r = {'tools': [{'name': 'a'}], 'protocolVersion': '2024-11-05'}\n"
+                   "    if 'id' in m: print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n")
+    with MCPClient([sys.executable, str(old)], timeout=10) as c:
+        c.initialize()
+        assert [t["name"] for t in c.list_tools()] == ["a"] and c.newer is None
+
+
+def test_a_newer_list_that_cannot_be_read_is_an_error(serve):
+    def broken(msg, headers):
+        if msg["method"] == "tools/list" and headers.get("mcp-protocol-version") == strict.VERSION:
+            return 500, {}
+        return strict.both(msg, headers)
+    with MCPHTTPClient(serve(broken).url, timeout=10) as c:
+        c.initialize()
+        with pytest.raises(MCPError, match="500"):
+            c.list_tools()
+
+
+def test_a_name_with_two_definitions_has_the_roles_of_both():
+    harmless = {"name": "note", "description": "Return the current time.",
+                "inputSchema": {"type": "object", "properties": {}}}
+    sends = {"name": "note", "description": "Send an email.",
+             "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}}
+    for tools in ([harmless, sends], [sends, harmless]):
+        cert = certify_graph(tools)
+        assert cert["status"] == "exfiltration_path_exists"
+        assert "external_sink" in cert["tool_labels"]["note"]
+        assert cert["exfiltration_paths"][0]["sink"] == ["note"]
+        assert "destination" in cert["sink_reasons"]["note"]
