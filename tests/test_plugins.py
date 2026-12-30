@@ -85,7 +85,7 @@ def test_an_add_on_brings_commands_probes_and_mappings(addon, capsys):
     assert "hello from acme" in out
     assert "INJ-01" in out and "ACME-01" in out and "LLM06 AML.T0053" in out
     assert compliance.labels("ACME-01") == [
-        "LLM06:2025 Excessive Agency", "ATLAS AML.T0053 LLM Plugin Compromise",
+        "LLM06:2025 Excessive Agency (LLM03:2026)", "ATLAS AML.T0053 AI Agent Tool Invocation",
         "NIST AI RMF MEASURE 2.7"]
     assert compliance.labels("INJ-01")   # the built-in ones still work
     assert nist.aml_for("ACME-01", "acme") == []

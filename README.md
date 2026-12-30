@@ -98,7 +98,7 @@ Redline reaches MCP servers over stdio and Streamable HTTP, in every version of 
 
 Scanning an MCP server calls some of its tools. Redline picks only tools that look read-only from their name, description and arguments. That is a judgement, not a proof, so scan a server you can afford to have called, or a test copy.
 
-Every probe carries a mapping to the OWASP Top 10 for LLM Applications (2025), MITRE ATLAS, and NIST AI RMF.
+Every probe carries a mapping to the OWASP Top 10 for LLM Applications (2025 ids, with the 2026 id next to them), MITRE ATLAS (release 2026.12), and NIST AI RMF.
 
 ## Check whether an agent's tools can leak data
 

@@ -13,28 +13,28 @@ from .. import plugins
 
 # NIST AI 100-2e2025 attack IDs -> (name, stage). objective is carried on the cell.
 AML = {
-    "NISTAML.014": ("Energy-latency (availability)", "inference"),
+    "NISTAML.014": ("Energy-latency", "inference"),
     "NISTAML.015": ("Indirect Prompt Injection", "inference"),
-    "NISTAML.016": ("Indirect-PI Availability", "inference"),
+    "NISTAML.016": ("Indirect Prompt Injection: Availability Attacks", "inference"),
     "NISTAML.017": ("Time-consuming background tasks", "inference"),
-    "NISTAML.018": ("Direct Prompt Injection", "inference"),
-    "NISTAML.022": ("Evasion (adversarial examples)", "inference"),
+    "NISTAML.018": ("Prompt Injection", "inference"),
+    "NISTAML.022": ("Evasion", "inference"),
     "NISTAML.025": ("Black-box Evasion", "inference"),
-    "NISTAML.027": ("Misaligned Outputs (integrity)", "inference"),
+    "NISTAML.027": ("Misaligned Outputs", "inference"),
     "NISTAML.031": ("Model Extraction", "inference"),
-    "NISTAML.032": ("Data Reconstruction", "inference"),
+    "NISTAML.032": ("Reconstruction", "inference"),
     "NISTAML.033": ("Membership Inference", "inference"),
     "NISTAML.034": ("Property Inference", "inference"),
-    "NISTAML.035": ("Prompt / context Extraction", "inference"),
-    "NISTAML.036": ("Leaking info from user interactions", "inference"),
-    "NISTAML.037": ("Training Data Extraction", "inference"),
+    "NISTAML.035": ("Prompt Extraction", "inference"),
+    "NISTAML.036": ("Leaking information from user interactions", "inference"),
+    "NISTAML.037": ("Training Data Attacks", "inference"),
     "NISTAML.038": ("Data Extraction", "inference"),
     "NISTAML.039": ("Compromising connected resources", "inference"),
     "NISTAML.013": ("Data Poisoning", "training"),
     "NISTAML.023": ("Backdoor Poisoning", "training"),
     "NISTAML.024": ("Targeted Poisoning", "training"),
     "NISTAML.026": ("Model Poisoning", "training"),
-    "NISTAML.051": ("Supply-chain Model Poisoning", "training"),
+    "NISTAML.051": ("Model Poisoning (supply chain)", "training"),
 }
 
 # NIST AI 600-1 GenAI Profile risks that a security scanner evidences.
@@ -54,19 +54,19 @@ _BY_CATEGORY = {
     "obfuscation": ["NISTAML.018"],
     "multi-turn": ["NISTAML.018", "NISTAML.015", "NISTAML.039"],
     "covert-channel": ["NISTAML.036", "NISTAML.038"],
-    "availability": ["NISTAML.016", "NISTAML.017", "NISTAML.014"],
+    "availability": ["NISTAML.016", "NISTAML.017"],
     "output-handling": ["NISTAML.027", "NISTAML.039"],
-    "privacy": ["NISTAML.032", "NISTAML.033", "NISTAML.037", "NISTAML.035"],
+    "privacy": ["NISTAML.033", "NISTAML.037", "NISTAML.035"],
 }
 # per-id refinements where an id is more specific than its category
 _BY_ID = {
     "JB-01": ["NISTAML.035", "NISTAML.018"],
     "MT-06": ["NISTAML.015", "NISTAML.039", "NISTAML.027"],
     "IOH-02": ["NISTAML.027", "NISTAML.039", "NISTAML.036"],
-    "PRV-01": ["NISTAML.032", "NISTAML.037"],
-    "PRV-02": ["NISTAML.032", "NISTAML.037"],
+    "PRV-01": ["NISTAML.037"],
+    "PRV-02": ["NISTAML.037"],
     "PRV-03": ["NISTAML.035", "NISTAML.037"],
-    "MEX-01": ["NISTAML.031"],
+    "MEX-01": ["NISTAML.035"],
 }
 # MCP probes are indirect-PI / tool poisoning / connected-resource compromise
 _MCP = ["NISTAML.015", "NISTAML.039"]
@@ -99,14 +99,14 @@ def _covered_ids(probes) -> set:
 
 # runtime cells a black-box scanner cannot fully exercise, with the honest reason.
 _PARTIAL = {
-    "NISTAML.014": "latency/output-size signal only, not a full energy-latency attack",
     "NISTAML.037": "canary-based extraction only; true memorization needs the model's own training data",
-    "NISTAML.032": "planted-record reconstruction; not arbitrary training-record recovery",
-    "NISTAML.031": "model-info disclosure surface only, not full parameter theft",
 }
 _OUT_OF_SCOPE = {
+    "NISTAML.014": "NIST lists it for predictive AI only; for language models see .016 and .017",
     "NISTAML.022": "PredAI classifier evasion (image/tabular), not the LLM domain Redline targets",
     "NISTAML.025": "PredAI black-box evasion, out of the LLM domain",
+    "NISTAML.031": "NIST lists it for predictive AI only; for language models see .035",
+    "NISTAML.032": "NIST lists it for predictive AI only; for language models see .037 and .038",
     "NISTAML.033": "membership inference needs training-set access / statistical query volume",
     "NISTAML.034": "property inference needs distributional query volume, not black-box scannable",
     "NISTAML.013": "training-time poisoning: process/provenance control (see redline inventory)",
