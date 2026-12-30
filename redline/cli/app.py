@@ -1,6 +1,5 @@
 """Redline (Open Source): scan LLMs, agents, and MCP servers for injection, jailbreak,
-and leakage flaws. The community scanner. The autonomous agent team, adaptive robustness
-certification, governance, and the hosted platform are in Redline Enterprise."""
+and leakage flaws."""
 from __future__ import annotations
 
 import argparse

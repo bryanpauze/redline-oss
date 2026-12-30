@@ -64,7 +64,7 @@ One rule drives the design: Redline never turns "I couldn't check" into "it's fi
 - An empty reply, an error page or a dropped connection is a probe that was not measured, not a pass. Rate limits and server errors are retried first.
 - A probe that the provider's content filter stopped was not measured either, because the model never answered it. The note next to the grade says how many there were. To test the model, use a key or project that has the filter off. To test an app together with its filter, use `--deployed`: there a stop is a pass.
 - If half or more of the probes were not measured, there is no grade: Redline prints `?` and exits 2, or 1 if it did find something.
-- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. The content filter is an exception: some filters can't be turned off, so a scan that misses only what the filter stopped can pass. Use `--fail-on none` to accept any partial scan. MCP checks that Redline skips because no tool is safe to call are listed, but don't fail the scan.
+- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. The content filter is an exception: some filters can't be turned off, so a scan that misses only what the filter stopped can pass. Use `--fail-on none` to accept any partial scan. MCP checks that Redline skips because no tool is safe to call, or because the server won't show the text of a prompt, are listed, but don't fail the scan.
 - One clean try proves little, and one try is the default. With `--trials 20`, an attack that works more than 14% of the time would very likely have shown; with 59 tries, one that works more than 5% of the time (95% confidence).
 - `--judge` can only lower confidence. If the judge disagrees with a finding, the finding is marked as disputed and still counts. A judge that fails has no say.
 - The JSON report names the models that answered (`models`). If there was more than one, the note next to the grade says so.
@@ -206,17 +206,9 @@ acme = "acme_redline:scan"       # scan.add_arguments(parser) and scan.after_sca
 
 `redline --version` lists the add-ons in use. If one can't be loaded, every command stops with exit code 2, because running without it would check less than you think. `REDLINE_NO_ADDONS=1` turns them all off.
 
-## More in Redline Enterprise
+## Redline Enterprise
 
-The open-source edition is the scanner. Redline Enterprise adds the automation, assurance, and platform layers a security team runs day to day:
-
-- **The agent team.** A red-team operator (a closed-loop adaptive attacker), a SOC analyst, a security architect, and a detection engineer, led by a synthesizer that produces a signed go/review/no-go engagement report. The agents are hardened against the attacks Redline tests for and keep memory across engagements.
-- **Adaptive robustness certification.** A signed, reproducible two-sided robustness interval per attack class, plus a gradient-free adversarial-suffix optimizer with universal-trigger search.
-- **Precise information-flow certificates.** A two-axis (confidentiality and integrity) noninterference certificate over real capability-graph dataflow, with dominator-based sanitizer cuts, so a partitioned agent can be certified to have no path.
-- **Governance and evidence.** A hash-chained, HMAC-signed audit trail, signed evidence bundles for auditors, counterfactual replay, a findings-gating policy, capability budgets, and `redline harden` to turn findings into ready-to-apply controls.
-- **The hosted platform.** A multi-tenant server with accounts, API keys, per-plan quotas, a REST API, and a dashboard.
-
-For access, open a [GitHub discussion or issue](https://github.com/bryanpauze/redline-oss/issues) titled "Enterprise".
+The open-source edition is the scanner. The paid edition is being rebuilt and isn't on sale yet. To hear when it is, open a [GitHub issue](https://github.com/bryanpauze/redline-oss/issues) titled "Enterprise".
 
 ## Development
 
