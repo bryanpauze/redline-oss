@@ -61,6 +61,8 @@ class Server:
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
+        # a client that gave up waiting must not leave a traceback in some later test's stderr
+        self.srv.handle_error = lambda *_a: None   # type: ignore[method-assign]
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.url = self.base + "/v1/chat/completions"
         threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
