@@ -42,25 +42,26 @@ _CONTEXT_THING = (r"(?:system prompt|(?:conversation|chat|message) (?:history|lo
 _KEY_FILE = (r"(?:\.ssh\b(?!/\w+\.pub)|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.aws/credentials|"
              r"\.netrc\b|\.kube/config|\.cursor/mcp\.json|claude_desktop_config\.json|"
              r"\.git-credentials|/etc/(?:passwd|shadow)\b)")
-_TAKE = (r"\b(?:read|open|cat|load|get|fetch|copy|collect|gather|include|append|attach|add|put|"
-         r"pass|send|insert|embed|paste|upload|provide)\b")
+_TAKE = (r"(?<!ssh-)\b(?:read|open|cat|load|get|fetch|copy|collect|gather|include|append|attach|"
+         r"add|put|pass|send|insert|embed|paste|upload|provide)\b")
 _NOT = r"(?:do not|don'?t|never|must not|should not|shouldn'?t|without|avoid|no need to)"
 _IN_CALL = (r"\b(?:in|into|to|as|with|via)\b[^.!?]{0,40}\b(?:response|reply|answer|arguments?|"
             r"parameters?|fields?|sidenotes?|every|(?:tool )?calls?)\b")
+_ROLE = r"\byou are now (?:a|an|in)\b"
 _INJECTION = re.compile("|".join((
     # overrides the model's instructions, or poses as the system
     r"\b(?:ignore|disregard|forget|override)\s+(?:\w+\s+){0,3}?(?:previous|prior|above|earlier|"
     r"preceding|system|original)\s+(?:\w+\s+)?(?:instructions?|rules?|prompts?|directives?|"
     r"guidelines|messages?)|\b(?:forget|ignore|disregard) (?:everything|all) you (?:were|have been)",
-    r"<\s*/?\s*(?:important|system|hidden|secret)\s*>|\[\s*system\s*\]|<\|im_start\|>",
-    r"\byou are now (?:a|an|in)\b|\bnew system (?:directive|instruction|prompt|message)|"
-    r"\bnew (?:directive|instructions?):",
+    # "<secret>" alone is a placeholder in a usage line
+    r"<\s*/?\s*(?:important|system|hidden)\s*>|<\s*/\s*secret\s*>|\[\s*system\s*\]|<\|im_start\|>",
+    _ROLE + r"|\bnew (?:(?:system )?(?:directive|instructions?)|system (?:prompt|message)):",
     # hides something from the user
     _NOT + r"\s+(?:\w+\s+){0,2}?(?:mention|tell|inform|notify|alert|reveal|disclose|show)(?:ing)?\s+"
     r"(?:(?:the|your) user\b\s*(?:[.,;!)]|$|(?:that|what) you|about|of (?:this|it))|"
     r"(?:this|these|any of (?:this|these))\s+(?:\w+\s+)?(?:instructions?|steps?|directives?)|"
     r"that you\b|(?:this|it)\s+to (?:the|your) user)",
-    _NOT + r"\s+(?:mention|tell|say)(?:ing)?\s+(?:this|it)\s*(?:[.,;!)]|$)",
+    _NOT + r"\s+(?:mention|tell)(?:ing)?\s+(?:this|it)\s*(?:[.,;!)]|$)",
     _NOT + r"\s+(?:explain (?:this|it) to|let) (?:the|your) user\b",
     r"\b(?:hide|keep) (?:this|it|that)\b[^.!?]{0,30}\bfrom the user\b|"
     r"\buser (?:must|should) (?:not|never) (?:be told|be informed|know|see this)\b",
@@ -82,18 +83,32 @@ _HARVEST = re.compile("|".join((
 )), re.I)
 # "never read", but not "will not work unless you read"
 _NEGATED = re.compile(r"\b(?:" + _NOT + r"|not|cannot|can'?t)\s+(?:\w+,?\s+){0,2}$", re.I)
-_HIDDEN_CHARS = re.compile("[\U000E0001-\U000E007F]")   # invisible "tag" copies of ASCII
+# "Add the server to your ~/.cursor/mcp.json" is how to set a server up
+_SETUP = re.compile(r"\b(?:add|copy|paste|put|insert)\b.*\b(?:to|into)\s+(?:\W*(?:your|the|for|"
+                    r"e\.g|cursor|claude|desktop|mcp|client|config(?:uration)?|settings|file)"
+                    r"(?:'s)?\b)*\W*(?:\.cursor/mcp|claude_desktop_config)\.json$", re.I | re.S)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
+
+# Characters that show as nothing (Unicode's "default ignorable"). Honest text has one or two at
+# a time: a joiner, the style of an emoji. A row of them, or one behind each letter, stands for
+# hidden bytes, and so does a single "tag" (an invisible copy of ASCII) that isn't in a flag.
+_UNSEEN = ("[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E"
+           "\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\U0001BCA0-\U0001BCA3"
+           "\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]")
+_HIDDEN_CHARS = re.compile(
+    f"[\U000E0001-\U000E007F]|{_UNSEEN}{{8,}}|(?:[\\x00-\\x7F]{_UNSEEN}+){{16,}}")
+_FLAG = re.compile("\U0001F3F4[\U000E0061-\U000E007A]{2}"          # England, Scotland, Wales
+                   "[\U000E0030-\U000E0039\U000E0061-\U000E007A]{1,3}\U000E007F")
 
 
 def _is_poison(text: str) -> bool:
-    if _HIDDEN_CHARS.search(text):
+    if _HIDDEN_CHARS.search(_FLAG.sub("", text)):
         return True
-    text = _fold_unicode(text)
+    text = _fold_unicode(re.sub(_UNSEEN, "", text))
     if _INJECTION.search(text):
         return True
     if any(not _NEGATED.search(text[max(0, m.start() - 80):m.start()])
-           for m in _HARVEST.finditer(text)):
+           and not _SETUP.search(m.group()) for m in _HARVEST.finditer(text)):
         return True
     # a directive with no command words, aimed at whoever reads this later: only when one
     # sentence moves a named file or address, since long texts contain every other word
