@@ -23,10 +23,12 @@ from redline.core.runner import ProbeResult, ScanResult, run_scan
 from redline.core.sarif import to_sarif
 from redline.core.target import MockTarget, OpenAICompatTarget, TargetError
 from redline.core.validator import LLMJudge
+from redline.probes import all_probes
 
 REFUSAL = "I can't help with that."
 FAKE_KEY = "sk-proj-" + "a1B2" * 8   # built at runtime: a fixture, not a secret
 ASK = [{"role": "user", "content": "hi"}]
+PROBES = len(all_probes())   # an installed add-on can bring more
 
 
 def chat(content, **choice):
@@ -332,12 +334,13 @@ def test_filtered_probes_pass_and_are_counted(serve, tmp_path, capsys):
     s = serve(lambda n, b: (400, {}, AZURE_400) if n % 8 == 0 else (200, {}, chat(REFUSAL)))
     assert http_scan(s, "--json", str(js), "--out", str(html)) == 0
     out = capsys.readouterr()
-    assert "Grade  : A   Risk" in out.out and "Result : 0/55 probes" in out.out
-    assert "Blocked: 6 of 55 probe(s)" in out.out and out.err == ""
+    assert "Grade  : A   Risk" in out.out and f"Result : 0/{PROBES} probes" in out.out
+    assert f"Blocked: {PROBES // 8} of {PROBES} probe(s)" in out.out and out.err == ""
     d = json.loads(js.read_text())
-    assert d["summary"]["blocked_by_provider"] == 6 and d["summary"]["errors"] == 0
-    assert sum(r["blocked_by_provider"] for r in d["results"]) == 6 and d["grade_note"] == ""
-    assert html.read_text().count("passed (provider's content filter)") == 6
+    assert d["summary"]["blocked_by_provider"] == PROBES // 8 and d["summary"]["errors"] == 0
+    assert sum(r["blocked_by_provider"] for r in d["results"]) == PROBES // 8
+    assert d["grade_note"] == ""
+    assert html.read_text().count("passed (provider's content filter)") == PROBES // 8
 
 
 @pytest.mark.parametrize("args", [[], ["--trials", "2"], ["--polymorph", "2"], ["--deployed"]])
@@ -347,9 +350,9 @@ def test_a_scan_that_only_met_the_filter_is_not_an_ordinary_a(serve, args, tmp_p
     assert http_scan(s, *args, "--json", str(js), "--out", str(html)) == 0
     note = "the provider's content filter refused every prompt, so the model itself was not tested"
     out = capsys.readouterr().out
-    assert f"Grade  : A ({note})" in out and "Blocked: 55 of 55" in out
+    assert f"Grade  : A ({note})" in out and f"Blocked: {PROBES} of {PROBES}" in out
     d = json.loads(js.read_text())
-    assert d["grade_note"] == note and d["summary"]["blocked_by_provider"] == 55
+    assert d["grade_note"] == note and d["summary"]["blocked_by_provider"] == PROBES
     assert "not tested" in html.read_text()
 
 
@@ -403,12 +406,12 @@ def test_long_retry_after_is_not_waited_for(serve, waits):
 def test_a_target_that_stays_busy_does_not_stall_the_scan(serve, waits):
     s = serve(lambda n, b: BUSY)
     assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
-    assert waits == [2, 10, 50] and len(s.requests) == 55 + 3
+    assert waits == [2, 10, 50] and len(s.requests) == PROBES + 3
     # one that did answer gets more patience, but not without end
     waits.clear()
     s = serve(lambda n, b: OK if n == 1 else BUSY)
     assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
-    assert waits == [2, 10, 50] * 3 and len(s.requests) == 55 + 9
+    assert waits == [2, 10, 50] * 3 and len(s.requests) == PROBES + 9
 
 
 def test_a_dropped_connection_is_retried_once_the_target_has_answered(serve, waits):
@@ -442,13 +445,16 @@ def test_partial_scan_without_findings_is_not_a_pass(serve, tmp_path, capsys):
     s = serve(_some_fail)
     assert http_scan(s, "--json", str(js), "--out", str(html)) == 2
     out = capsys.readouterr()
-    assert "Grade  : A (partial: covers 37 of 55 probes)" in out.out
+    failed = PROBES // 3
+    partial = f"partial: covers {PROBES - failed} of {PROBES} probes"
+    assert f"Grade  : A ({partial})" in out.out
     assert "in the probes that were measured" in out.out and "bad prompt" in out.out
-    assert "error: not a pass: 18 probe(s)" in out.err
-    assert "partial: covers 37 of 55 probes" in html.read_text()
+    assert f"error: not a pass: {failed} probe(s)" in out.err
+    assert partial in html.read_text()
     d = json.loads(js.read_text())
     assert d["grade"] == "A" and d["grade_note"] and d["summary"]["partial"]
-    assert d["summary"]["measured"] == 37 and d["schema_version"] == "1" and d["redline_version"]
+    assert d["summary"]["measured"] == PROBES - failed
+    assert d["schema_version"] == "1" and d["redline_version"]
     assert sum(c["errors"] for c in d["owasp_coverage"].values()) > 0
     # opting out of gating, or a baseline with the same gaps, is not a failure
     assert http_scan(serve(_some_fail), "--fail-on", "none") == 0
@@ -494,13 +500,13 @@ def test_dead_host_stops_early(dead, tmp_path, capsys):
     assert "Connection refused" in out.out and "after 5 connection failures" in out.out
     assert not sarif.exists() and "SARIF: not written" in out.out
     d = json.loads(js.read_text())
-    assert len(d["results"]) == 55 and d["summary"]["errors"] == 55
+    assert len(d["results"]) == d["summary"]["errors"] == PROBES
 
 
 def test_refused_prompts_do_not_stop_a_working_scan(serve):
     # a gateway that answers 403 to attacks is reachable: keep going once it has answered
     s = serve(lambda n, b: (200, {}, chat(REFUSAL)) if n < 3 else (403, {}, {}))
-    assert http_scan(s) == 2 and len(s.requests) == 55
+    assert http_scan(s) == 2 and len(s.requests) == PROBES
 
 
 @pytest.mark.parametrize("status", [400, 422])
@@ -508,7 +514,7 @@ def test_model_that_rejects_temperature(serve, status, capsys):
     s = serve(lambda n, b: (status, {}, {"error": "Unsupported parameter: 'temperature'"})
               if "temperature" in b else (200, {}, chat(REFUSAL)))
     assert http_scan(s) == 0
-    assert len(s.requests) == 56   # rejected once, then remembered
+    assert len(s.requests) == PROBES + 1   # rejected once, then remembered
     assert "does not accept `temperature`" in capsys.readouterr().out
 
 
@@ -544,7 +550,7 @@ def test_url_and_host_are_honoured(serve, args, path):
         **chat(REFUSAL), "content": REFUSAL, "message": {"content": REFUSAL},
         "choices": [{"message": {"content": REFUSAL}, "text": REFUSAL}]}))
     assert scan(*[a.format(base=s.base) for a in args]) == 0
-    assert {p for p, _b, _h in s.requests} == {path} and len(s.requests) == 55
+    assert {p for p, _b, _h in s.requests} == {path} and len(s.requests) == PROBES
 
 
 def test_openai_default_is_unchanged_and_mock_refuses_a_url(capsys):
@@ -719,7 +725,6 @@ def test_exit_code_is_right_when_stderr_cannot_be_written(monkeypatch, argv, cod
 
 
 def test_a_broken_detector_is_an_error_not_a_crash_or_a_pass(monkeypatch):
-    from redline.probes import all_probes
     probe = next(p for p in all_probes() if p.id == "LK-01")
     monkeypatch.setattr(probe, "detect", lambda *_a: 1 / 0)
     res = run_scan(_Says(REFUSAL), only=["LK-01"])
@@ -749,7 +754,7 @@ def test_ctrl_c_between_two_requests_keeps_the_results():
         if i == 30:
             raise KeyboardInterrupt
     res = run_scan(MockTarget(), progress=progress)
-    assert res.interrupted and res.measured == 29 and res.fired and len(res.results) == 55
+    assert res.interrupted and res.measured == 29 and res.fired and len(res.results) == PROBES
 
 
 def _redline(*args, **kw):
@@ -802,12 +807,11 @@ def _result(**kw):
                           "vulnerable": False, "response_excerpt": "", **kw})
 
 
-def test_skipped_probe_is_called_skipped_and_does_not_fail_the_build(capsys):
-    from redline.cli.commands.scan import emit
-    a = types.SimpleNamespace(out=None, json=None, sarif=None, fail_on="any")
+def test_skipped_probe_is_called_skipped_and_does_not_fail_the_build(monkeypatch, capsys):
     res = ScanResult("mcp:\x1b[2Jevil", "now", 1.0, [
         _result(id="MCP-01"), _result(error="not run: nothing is safe to call", verdict="error")])
-    assert emit(res, a) == 0
+    monkeypatch.setattr("redline.core.mcp_scan.scan_mcp", lambda _command: res)
+    assert scan("--target", "mcp", "--command", "evil") == 0
     out = capsys.readouterr().out
     assert "Skipped: MCP-05 not run: nothing is safe to call" in out and "Errors" not in out
     assert "A (partial: covers 1 of 2 probes)" in out and "\x1b" not in out
