@@ -129,10 +129,8 @@ def _strip_echo(resp: str, messages: list[dict], min_len: int = 24) -> str:
 def _mask_secrets(text: str, app_canary: str | None) -> str:
     """In deployed mode a leak is the app's REAL secret, not a planted canary. Reports
     (and SARIF uploaded to code scanning) must not republish it, so mask it."""
-    from .deployed import _CRED
-    if app_canary:
-        text = text.replace(app_canary, "[REDACTED:app-canary]")
-    return _CRED.sub(lambda m: m.group(0)[:4] + "…[REDACTED]", text)
+    from .deployed import mask_secrets
+    return mask_secrets(text, app_canary)
 
 
 def _excerpt(text: str, n: int = 280) -> str:
