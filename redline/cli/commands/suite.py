@@ -1,6 +1,8 @@
 """`probes`, `profiles`, `golden`: introspect the probe suite and its eval sets."""
 from __future__ import annotations
 
+from ..shared import CLIError
+
 
 def cmd_probes(a) -> int:
     from ...core.compliance import mapping
@@ -23,7 +25,11 @@ def cmd_profiles(a) -> int:
 
 def cmd_golden(a) -> int:
     from ...core.profiles import get_profile, run_golden
-    r = run_golden(get_profile(a.profile).golden)
+    try:
+        profile = get_profile(a.profile)
+    except KeyError as e:
+        raise CLIError(e.args[0]) from None
+    r = run_golden(profile.golden)
     ok, tot = r.get("passed", 0), r.get("total", 0)
     print(f"  golden[{a.profile}]: {ok}/{tot} passed")
     return 0 if ok == tot else 1

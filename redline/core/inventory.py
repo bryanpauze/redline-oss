@@ -116,6 +116,7 @@ class Inventory:
     artifacts: list = field(default_factory=list)
     findings: list = field(default_factory=list)
     files_scanned: int = 0
+    unread: int = 0      # files and folders that should have been looked at and weren't
 
     def _add_pkg(self, pkg: str, where: str):
         kind, name = PACKAGES[pkg]
@@ -133,7 +134,7 @@ class Inventory:
             "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tool": {"name": "Redline", "version": __version__},
             "summary": {
-                "files_scanned": self.files_scanned,
+                "files_scanned": self.files_scanned, "unread": self.unread,
                 "providers": sorted(n for n, v in self.providers.items()
                                     if v["kind"] in ("provider", "provider?", "gateway", "runtime")),
                 "frameworks": sorted(n for n, v in self.providers.items() if v["kind"] == "framework"),
@@ -375,9 +376,16 @@ def _scan_prompt_intent(inv: Inventory, rel: str, path: str, root: str | None = 
 
 
 def build_inventory(root: str) -> Inventory:
+    """Walk `root` and report the AI in it. OSError if `root` is not a readable folder:
+    nothing found there would look like nothing to find."""
     root = os.path.abspath(root)
+    os.listdir(root)
     inv = Inventory(root=root)
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def cannot_list(_err):
+        inv.unread += 1
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=cannot_list):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for fn in filenames:
             path = os.path.join(dirpath, fn)
@@ -404,6 +412,7 @@ def build_inventory(root: str) -> Inventory:
                 continue
             text = _read_text(path, root)
             if text is None:
+                inv.unread += 1
                 continue
             inv.files_scanned += 1
             _scan_secrets(inv, rel, text)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from ..shared import write_json
+from ..shared import CLIError, plain, write_json, write_text
 
 
 def cmd_inventory(a) -> int:
@@ -14,12 +14,15 @@ def cmd_inventory(a) -> int:
         write_json(a.json, d)
     if a.cyclonedx:
         write_json(a.cyclonedx, to_cyclonedx(d))
-    print(f"\n  AI inventory of {d['root']}  ({sm['files_scanned']} files)")
+    print(f"\n  AI inventory of {plain(d['root'], 400)}  ({sm['files_scanned']} files)")
     print(f"  Providers : {', '.join(sm['providers']) or '-'}")
-    print(f"  Models    : {', '.join(m['id'] for m in d['models'][:12]) or '-'}")
-    print(f"  MCP servers: {', '.join(s['name'] for s in d['mcp_servers']) or '-'}")
+    print(f"  Models    : {plain(', '.join(m['id'] for m in d['models'][:12]), 800) or '-'}")
+    print(f"  MCP servers: {plain(', '.join(s['name'] for s in d['mcp_servers']), 800) or '-'}")
+    if sm["unread"]:
+        print(f"  Not read  : {sm['unread']} file(s) or folder(s) (no permission, binary, "
+              "or too large)")
     for f in d["findings"]:
-        print(f"    [{f['severity']:8}] {f['title']}  ({f['location']})")
+        print(f"    [{f['severity']:8}] {plain(f['title'])}  ({plain(f['location'], 400)})")
     order = ["critical", "high", "medium", "low"]
     if a.fail_on == "none":
         return 0
@@ -34,10 +37,18 @@ def cmd_egress_scan(a) -> int:
         with open(path, errors="ignore") as f:
             lines += f.read().splitlines()
     egress = analyze_lines(lines)
+    if lines and not egress["hosts_seen"]:   # e.g. a compressed log: nothing was checked
+        raise CLIError(f"no hostname found in {len(lines)} log line(s); "
+                       "expected a plain-text DNS, proxy or firewall log")
     inv = None
     if a.inventory:
-        with open(a.inventory) as f:
-            inv = json.load(f)
+        with open(a.inventory, encoding="utf-8") as f:
+            try:
+                inv = json.load(f)
+            except ValueError as e:
+                raise CLIError(f"{a.inventory} is not JSON: {e}") from e
+        if not isinstance(inv, dict) or not isinstance(inv.get("summary"), dict):
+            raise CLIError(f"{a.inventory} is not a report from `redline inventory --json`")
     delta = shadow_delta(egress, inv)
     shadow = delta["shadow_ai_providers"]
     print(f"\n  Providers on the wire: {', '.join(egress.get('providers', {})) or '-'}")
@@ -51,8 +62,7 @@ def cmd_coverage(a) -> int:
     c = cov_mod.build(all_probes())
     print(cov_mod.render_text(c))
     if a.out:
-        with open(a.out, "w") as f:
-            f.write(cov_mod.render_markdown(c))
+        write_text(a.out, cov_mod.render_markdown(c))
         print(f"\n  Markdown: {a.out}")
     if a.json:
         write_json(a.json, c)

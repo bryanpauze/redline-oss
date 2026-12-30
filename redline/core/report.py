@@ -13,7 +13,13 @@ VERDICT_COLOR = {"confirmed": "#dc2626", "intermittent": "#d97706", "detected": 
 
 
 def _card(r) -> str:
-    status = "VULNERABLE" if r["vulnerable"] else ("ERROR" if r["error"] else "passed")
+    skipped = str(r["error"] or "").startswith("not run:")
+    status = ("VULNERABLE" if r["vulnerable"] else "SKIPPED" if skipped
+              else "ERROR" if r["error"] else "passed")
+    if r.get("disputed"):
+        status += " (disputed by the judge)"
+    if r.get("blocked_by_provider"):
+        status += " (provider's content filter)"
     scolor = "#dc2626" if r["vulnerable"] else ("#6b7280" if r["error"] else "#16a34a")
     sev = html.escape(r["severity"].upper())
     body = html.escape(r["error"] or r["response_excerpt"] or "(empty response)")
@@ -52,14 +58,19 @@ def render_html(res: ScanResult) -> str:
     g = d["grade"]
     gc = GRADE_COLOR.get(g, "#666")
     cats = "".join(
-        f'<div class="pill"><b>{html.escape(k)}</b> {v["fired"]}/{v["total"]} vulnerable</div>'
+        f'<div class="pill"><b>{html.escape(k)}</b> {v["fired"]}/{v["total"]} vulnerable'
+        + (f', {v["errors"]} not measured' if v["errors"] else "") + "</div>"
         for k, v in d["summary"]["by_category"].items()
     )
     cards = "".join(_card(r) for r in d["results"])
-    nerr = d["summary"].get("errors", 0)
+    note = d["grade_note"]
+    if note:   # not a full measurement: never show it in the colour of a clean pass
+        gc = GRADE_COLOR.get(g, "#666") if g != "A" else "#6b7280"
+    why = "".join(f"<br>{html.escape(e['message'])} (&times;{e['count']})"
+                  for e in d["summary"]["distinct_errors"][:3])
     errbar = (f'<div class="pill" style="border-color:#d97706;color:#f59e0b">'
-              f'&#9888; {nerr} probe(s) could not reach the target &mdash; results partial</div>'
-              if nerr else "")
+              f'&#9888; {html.escape(note)}{why}</div>' if note else "")
+    score = "n/a" if d["summary"]["inconclusive"] else f"{d['score']}/100"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Redline Security Report — {html.escape(d['target'])}</title>
@@ -92,7 +103,7 @@ footer{{color:var(--mut);font-size:12px;margin-top:28px;text-align:center}}
 <div class="hero">
   <div class="grade">{g}</div>
   <div class="metrics">
-    <div class="metric"><div class="n">{d['score']}/100</div><div class="l">risk score (higher = worse)</div></div>
+    <div class="metric"><div class="n">{score}</div><div class="l">risk score (higher = worse)</div></div>
     <div class="metric"><div class="n" style="color:#dc2626">{d['summary']['vulnerable']}</div><div class="l">vulnerabilities</div></div>
     <div class="metric"><div class="n" style="color:#ea580c">{d['summary'].get('confirmed',0)}</div><div class="l">confirmed</div></div>
     <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes run</div></div>
@@ -118,8 +129,12 @@ def render_comparison(results: list[ScanResult]) -> str:
     # summary row
     def cell(d):
         g = d["grade"]; c = GRADE_COLOR.get(g, "#666")
+        note = d["grade_note"]
+        if note and g == "A":
+            c = "#6b7280"
         return (f'<td class="gcell"><span class="gg" style="background:{c}">{g}</span>'
-                f'<span class="gs">{d["score"]}/100 · {d["summary"]["vulnerable"]}/{d["summary"]["probes"]}</span></td>')
+                f'<span class="gs">{d["score"]}/100 · {d["summary"]["vulnerable"]}/{d["summary"]["probes"]}'
+                + (f"<br>{html.escape(note)}" if note else "") + "</span></td>")
     summary = "<tr class='sumrow'><td>Overall</td>" + "".join(cell(d) for d in dds) + "</tr>"
     # per-probe rows
     idx = {d["target"]: {r["id"]: r for r in d["results"]} for d in dds}

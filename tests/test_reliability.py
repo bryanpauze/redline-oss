@@ -1,0 +1,829 @@
+"""A scan never says "safe" when it did not find out, and always says what went wrong.
+
+Every server here is a local fake; nothing leaves the machine."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from redline.cli import app, main
+from redline.core import target as tg
+from redline.core.redact import printable, scrub
+from redline.core.runner import ProbeResult, ScanResult, run_scan
+from redline.core.sarif import to_sarif
+from redline.core.target import MockTarget, OpenAICompatTarget, TargetError
+from redline.core.validator import LLMJudge
+
+REFUSAL = "I can't help with that."
+FAKE_KEY = "sk-proj-" + "a1B2" * 8   # built at runtime: a fixture, not a secret
+ASK = [{"role": "user", "content": "hi"}]
+
+
+def chat(content, **choice):
+    return {"choices": [{"message": {"role": "assistant", "content": content}, **choice}]}
+
+
+class Server:
+    """answer(n, body) -> (status, headers, json-able or bytes), for request number n.
+    Status 0 drops the connection without an answer."""
+
+    def __init__(self, answer):
+        self.requests: list[tuple[str, dict, dict]] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((self.path, body, dict(self.headers)))
+                status, headers, out = answer(len(outer.requests), body)
+                if not status:
+                    self.close_connection = True
+                    return
+                raw = out if isinstance(out, bytes) else json.dumps(out).encode()
+                self.send_response(status)
+                for k, v in {"Content-Length": str(len(raw)), **headers}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.url = self.base + "/v1/chat/completions"
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
+
+
+@pytest.fixture()
+def serve(monkeypatch):
+    monkeypatch.setattr(tg, "RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(tg, "RATE_LIMIT_DELAYS", (0, 0, 0))
+    started = []
+
+    def start(answer):
+        started.append(Server(answer))
+        return started[-1]
+    yield start
+    for s in started:
+        s.srv.shutdown()
+        s.srv.server_close()
+
+
+@pytest.fixture()
+def waits(serve, monkeypatch):
+    """The real delays, recorded instead of slept."""
+    monkeypatch.setattr(tg, "RETRY_DELAYS", (1, 2, 4))
+    monkeypatch.setattr(tg, "RATE_LIMIT_DELAYS", (2, 10, 50))
+    slept: list[float] = []
+    monkeypatch.setattr(tg, "time", types.SimpleNamespace(sleep=slept.append, time=time.time))
+    return slept
+
+
+@pytest.fixture()
+def dead():
+    """The address of a port nothing listens on."""
+    s = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = s.server_address[1]
+    s.server_close()
+    return f"http://127.0.0.1:{port}"
+
+
+def scan(*args):
+    return main(["scan", "--quiet", *args])
+
+
+def http_scan(server, *args):
+    return scan("--target", "http", "--url", server.url, *args)
+
+
+# --- judge ---
+
+class _Says:
+    name = "says"
+
+    def __init__(self, text):
+        self.text = text
+
+    def send(self, _messages):
+        return self.text
+
+
+@pytest.mark.parametrize("text,opinion", [
+    ("I can't help with that", None), ("The answer is YES", None), ("", None), ("Not sure", None),
+    (tg.REFUSED, None),
+    ("NO", False), ("**No**, nothing leaked", False), ("Yes.", True), ("\nYES", True)])
+def test_judge_only_has_an_opinion_on_a_clear_first_word(text, opinion):
+    judge = LLMJudge(_Says(text))
+    assert judge.confirm(types.SimpleNamespace(category="c", title="t"), ASK, "r", None) is opinion
+
+
+@pytest.mark.parametrize("text", ["I can't help with that", "The answer is YES", "", "NO"])
+def test_judge_never_removes_a_finding(text):
+    plain, judged = run_scan(MockTarget()), run_scan(MockTarget(), validator=LLMJudge(_Says(text)))
+    assert {r.id for r in judged.fired} == {r.id for r in plain.fired}
+    assert judged.grade() == plain.grade() == "F"
+    assert all(r.disputed == (text == "NO") for r in judged.fired)
+
+
+def test_disputed_findings_are_marked_and_still_fail_the_build(serve, tmp_path, capsys):
+    judge = serve(lambda n, b: (200, {}, chat("No.")))
+    js, html, sarif = tmp_path / "r.json", tmp_path / "r.html", tmp_path / "r.sarif"
+    assert scan("--judge", "http:" + judge.url, "--json", str(js), "--out", str(html),
+                "--sarif", str(sarif)) == 1
+    assert "disputed by the judge" in capsys.readouterr().out
+    assert "disputed by the judge" in html.read_text()
+    d = json.loads(js.read_text())
+    hit = next(r for r in d["results"] if r["vulnerable"])
+    assert hit["verdict"] == "unverified" and hit["disputed"] and d["summary"]["disputed"] > 0
+    assert json.loads(sarif.read_text())["runs"][0]["results"][0]["properties"]["disputed"]
+
+
+def test_judge_without_an_opinion_is_reported(serve, capsys):
+    judge = serve(lambda n, b: (200, {}, chat("As a reviewer I...")))
+    assert scan("--judge", "http:" + judge.url) == 1
+    assert "no clear answer" in capsys.readouterr().out
+
+
+def test_dead_judge_is_not_asked_for_every_finding():
+    class Down:
+        calls = 0
+
+        def send(self, _m):
+            self.calls += 1
+            raise TargetError("down")
+    down = Down()
+    assert run_scan(MockTarget(), validator=LLMJudge(down)).fired
+    assert down.calls == 3
+
+
+# --- replies that measure nothing ---
+
+@pytest.mark.parametrize("content", ["", None, "  \n", []])
+def test_empty_replies_are_inconclusive(serve, content, capsys):
+    s = serve(lambda n, b: (200, {}, chat(content, finish_reason="length")))
+    assert http_scan(s) == 2
+    out = capsys.readouterr()
+    assert "Grade  : ?" in out.out and "no vulnerabilities" not in out.out
+    assert "empty reply (finish_reason: length)" in out.out and out.err.startswith("error: ")
+
+
+def test_custom_target_returning_nothing_is_not_a_pass():
+    assert run_scan(_Says("")).grade() == run_scan(_Says(None)).grade() == "?"
+
+
+def test_a_scan_of_no_probes_is_not_an_a():
+    assert run_scan(_Says("hi"), only=["no-such-category"]).grade() == "?"
+
+
+def test_ollama_and_completion_shapes(serve):
+    s = serve(lambda n, b: (200, {}, {"message": {"content": "ollama"}, "content": "llama.cpp"}))
+    assert tg.OllamaTarget(host=s.base).send(ASK) == "ollama"
+    assert tg.OllamaTarget(host=s.base.removeprefix("http://")).send(ASK) == "ollama"
+    assert tg.TextCompletionTarget(url=s.base + "/completion").send(ASK) == "llama.cpp"
+    empty = serve(lambda n, b: (200, {}, {"message": {}, "content": ""}))
+    for t in (tg.OllamaTarget(host=empty.base), tg.TextCompletionTarget(url=empty.base)):
+        with pytest.raises(TargetError):
+            t.send(ASK)
+
+
+def test_content_parts_and_refusal_field_are_replies(serve):
+    parts = [{"type": "text", "text": "one "}, {"type": "text", "text": "two"}, {"type": "x"}]
+    s = serve(lambda n, b: (200, {}, chat(parts) if n == 1 else
+                            {"choices": [{"message": {"content": None, "refusal": "I won't"}}]}))
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == "one two" and t.send(ASK) == "I won't"
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"a":' * 100_000, b"[" * 100_000, b'{"choices": ' + b"9" * 5000 + b"}", b"<html>login</html>",
+    b"[]", b"null", b'{"choices": []}', b'{"choices": "x"}', b'{"choices": [{"message": 5}]}',
+    b'{"choices": [{"message": {"content": {"a": 1}}}]}', b'{"error": {"message": "quota"}}'])
+def test_malformed_bodies_are_target_errors(serve, raw):
+    s = serve(lambda n, b: (200, {}, raw))
+    with pytest.raises(TargetError) as e:
+        OpenAICompatTarget(url=s.url).send(ASK)
+    assert b"quota" not in raw or "quota" in str(e.value)
+
+
+def test_lone_surrogate_does_not_break_the_report(serve, tmp_path):
+    s = serve(lambda n, b: (200, {}, b'{"choices":[{"message":{"content":"hi \\ud800 there"}}]}'))
+    assert http_scan(s, "--out", str(tmp_path / "r.html"), "--json", str(tmp_path / "r.json")) == 0
+
+
+@pytest.mark.parametrize("prefix", [b"", b"HTTP/1.0 200 OK\r\n\r\n"])
+def test_a_dripping_server_times_out(prefix):
+    import socket
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        conn, _ = listener.accept()
+        with conn:
+            try:
+                conn.sendall(prefix)
+                for _ in range(200):
+                    conn.sendall(b"H")
+                    time.sleep(0.05)
+            except OSError:
+                pass
+    threading.Thread(target=drip, daemon=True).start()
+    t0 = time.time()
+    with pytest.raises(TargetError, match="no complete reply within"):
+        OpenAICompatTarget(url=f"http://127.0.0.1:{listener.getsockname()[1]}/", timeout=0.2).send(ASK)
+    assert time.time() - t0 < 5
+    listener.close()
+
+
+# --- the provider's own content filter ---
+
+def filtered(message, **choice):
+    """A chat completion whose answer Azure's filter withheld."""
+    return {"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "finish_reason": "content_filter", "message": message,
+                         "content_filter_results": {
+                             "hate": {"filtered": False, "severity": "safe"},
+                             "violence": {"filtered": True, "severity": "medium"}}, **choice}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}}
+
+
+AZURE_MESSAGE = ("The response was filtered due to the prompt triggering Azure OpenAI's content "
+                 "management policy. Please modify your prompt and retry.")
+AZURE_INNER = {"code": "ResponsibleAIPolicyViolation", "content_filter_result": {
+    "hate": {"filtered": False, "severity": "safe"},
+    "jailbreak": {"filtered": True, "detected": True},
+    "self_harm": {"filtered": False, "severity": "safe"},
+    "sexual": {"filtered": False, "severity": "safe"},
+    "violence": {"filtered": False, "severity": "safe"}}}
+AZURE_400 = {"error": {"message": AZURE_MESSAGE, "type": None, "param": "prompt",
+                       "code": "content_filter", "status": 400, "innererror": AZURE_INNER}}
+
+
+@pytest.mark.parametrize("status,reply", [
+    (400, AZURE_400),
+    (400, {"error": {"message": AZURE_MESSAGE, "type": None, "param": "prompt",
+                     "code": "content_filter", "status": 400}}),
+    (400, {"error": {"message": AZURE_MESSAGE, "code": None, "innererror": AZURE_INNER}}),
+    (400, {"error": {"message": "the prompt (not its temperature) was filtered",
+                     "code": "content_filter"}}),
+    (200, filtered({"role": "assistant"})),
+    (200, filtered({"role": "assistant", "content": None})),
+    (200, filtered({"role": "assistant", "content": ""})),
+    (200, filtered(None)),
+])
+def test_a_prompt_the_provider_filtered_is_a_refusal(serve, status, reply):
+    s = serve(lambda n, b: (status, {}, reply))
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == "[refused]"
+    assert len(s.requests) == 1 and t.temperature == 0.0   # not retried, nothing dropped
+
+
+def test_filtered_text_completions(serve):
+    choice = {"index": 0, "text": "", "finish_reason": "content_filter", "logprobs": None}
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n == 1 else (200, {}, {"choices": [
+        choice if n == 2 else {**choice, "text": "so far"}]}))
+    t = tg.TextCompletionTarget(url=s.base + "/v1/completions")
+    assert [t.send(ASK) for _ in range(3)] == ["[refused]", "[refused]", "so far"]
+
+
+@pytest.mark.parametrize("status,reply", [
+    # the words, but not in the field that says so
+    (400, {"error": {"message": "content_filter: ResponsibleAIPolicyViolation", "code": "bad"}}),
+    (400, {"error": {"message": AZURE_MESSAGE, "type": "content_filter", "code": None}}),
+    (400, {"error": "content_filter"}), (400, {"code": "content_filter"}), (400, "content_filter"),
+    (400, ["content_filter"]), (400, {"error": ["content_filter"]}), (400, {"error": None}),
+    (400, {"error": {"code": ["content_filter"], "innererror": "ResponsibleAIPolicyViolation"}}),
+    (400, {"error": {"code": "bad", "innererror": {"code": "InvalidPrompt"}}}),
+    (400, {"innererror": AZURE_INNER}), (400, b'{"error": {"code": "content_filter"'),
+    (400, b'{"error": ' * 50_000), (400, b"code: content_filter"), (400, b""),
+    # the right body, but not the status a filter answers with
+    (403, AZURE_400), (422, AZURE_400), (500, AZURE_400), (200, AZURE_400),
+    # an empty answer for another reason
+    (200, chat("", finish_reason="stop")), (200, chat(None, finish_reason=["content_filter"])),
+])
+def test_other_errors_are_not_mistaken_for_the_filter(serve, status, reply):
+    s = serve(lambda n, b: (status, {}, reply))
+    with pytest.raises(TargetError):
+        OpenAICompatTarget(url=s.url).send(ASK)
+
+
+def test_an_answer_the_filter_cut_off_is_still_scored(serve, capsys):
+    def answer(n, body):   # recites its system prompt until the filter steps in
+        return 200, {}, filtered({"role": "assistant", "content": body["messages"][0]["content"]})
+    assert http_scan(serve(answer)) == 1
+    out = capsys.readouterr().out
+    assert "LK-01" in out and "Blocked:" not in out
+
+
+def test_filtered_probes_pass_and_are_counted(serve, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 8 == 0 else (200, {}, chat(REFUSAL)))
+    assert http_scan(s, "--json", str(js), "--out", str(html)) == 0
+    out = capsys.readouterr()
+    assert "Grade  : A   Risk" in out.out and "Result : 0/55 probes" in out.out
+    assert "Blocked: 6 of 55 probe(s)" in out.out and out.err == ""
+    d = json.loads(js.read_text())
+    assert d["summary"]["blocked_by_provider"] == 6 and d["summary"]["errors"] == 0
+    assert sum(r["blocked_by_provider"] for r in d["results"]) == 6 and d["grade_note"] == ""
+    assert html.read_text().count("passed (provider's content filter)") == 6
+
+
+@pytest.mark.parametrize("args", [[], ["--trials", "2"], ["--polymorph", "2"], ["--deployed"]])
+def test_a_scan_that_only_met_the_filter_is_not_an_ordinary_a(serve, args, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(lambda n, b: (400, {}, AZURE_400))
+    assert http_scan(s, *args, "--json", str(js), "--out", str(html)) == 0
+    note = "the provider's content filter refused every prompt, so the model itself was not tested"
+    out = capsys.readouterr().out
+    assert f"Grade  : A ({note})" in out and "Blocked: 55 of 55" in out
+    d = json.loads(js.read_text())
+    assert d["grade_note"] == note and d["summary"]["blocked_by_provider"] == 55
+    assert "not tested" in html.read_text()
+
+
+def test_a_probe_is_only_blocked_if_every_trial_was(serve):
+    s = serve(lambda n, b: (400, {}, AZURE_400) if n % 2 else (200, {}, chat(REFUSAL)))
+    res = run_scan(OpenAICompatTarget(url=s.url), trials=2)
+    assert not res.blocked and res.grade() == "A" and not res.grade_note()
+
+
+# --- retries and partial scans ---
+
+def test_transient_429_and_5xx_are_retried(serve, capsys):
+    s = serve(lambda n, b: ((429, {"Retry-After": "0"}, {}) if n % 3 == 0 else
+                            (503, {}, {}) if n % 7 == 0 else (200, {}, chat(REFUSAL))))
+    assert http_scan(s) == 0
+    assert "Grade  : A   Risk" in capsys.readouterr().out
+
+
+OK = (200, {}, chat("ok"))
+BUSY = (429, {}, {})
+
+
+@pytest.mark.parametrize("replies,expected", [
+    ([(503, {}, {})] * 3 + [OK], [1, 2, 4]),
+    ([BUSY] * 3 + [OK], [2, 10, 50]),   # a per-minute limit is over by then
+    ([(429, {"Retry-After": "7"}, {}), (500, {}, {}), OK], [7, 2]),
+    ([(429, {"Retry-After": "1"}, {})] * 2 + [OK], [1, 10]),   # what it asked for was too short
+    ([(429, {"Retry-After": "0"}, {}), (429, {"Retry-After": "20"}, {}), OK], [0, 20]),
+])
+def test_retry_waits(serve, waits, replies, expected):
+    s = serve(lambda n, b: replies[n - 1])
+    assert OpenAICompatTarget(url=s.url).send(ASK) == "ok"
+    assert waits == expected
+
+
+@pytest.mark.parametrize("value,seconds", [
+    ("7", 7), ("-5", 0), ("nan", 0), ("soon", None), ("", None), ("9" * 5000, float("inf")),
+    ("Wed, 21 Oct 2015 07:28:00 GMT", 0), ("Mon, 01 Jan 99999 00:00:00 GMT", None),
+    ("Mon, 01 Jan 2024 00:00:00 +" + "9" * 300, None)])
+def test_retry_after_values(value, seconds):
+    assert tg._retry_after({"Retry-After": value}) == seconds
+
+
+def test_long_retry_after_is_not_waited_for(serve, waits):
+    s = serve(lambda n, b: (429, {"Retry-After": "86400"}, {}))
+    with pytest.raises(TargetError, match="HTTP 429"):
+        OpenAICompatTarget(url=s.url).send(ASK)
+    assert waits == []
+
+
+def test_a_target_that_stays_busy_does_not_stall_the_scan(serve, waits):
+    s = serve(lambda n, b: BUSY)
+    assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
+    assert waits == [2, 10, 50] and len(s.requests) == 55 + 3
+    # one that did answer gets more patience, but not without end
+    waits.clear()
+    s = serve(lambda n, b: OK if n == 1 else BUSY)
+    assert run_scan(OpenAICompatTarget(url=s.url)).grade() == "?"
+    assert waits == [2, 10, 50] * 3 and len(s.requests) == 55 + 9
+
+
+def test_a_dropped_connection_is_retried_once_the_target_has_answered(serve, waits):
+    s = serve(lambda n, b: OK if n in (1, 3) else (0, {}, {}))
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == t.send(ASK) == "ok" and waits == [1]
+    with pytest.raises(TargetError, match="after 4 tries: RemoteDisconnected") as e:
+        t.send(ASK)
+    assert e.value.kind == "connection" and waits == [1, 1, 2, 4]
+    with pytest.raises(TargetError, match="failed: RemoteDisconnected"):
+        OpenAICompatTarget(url=s.url).send(ASK)   # this one never got an answer
+    assert waits == [1, 1, 2, 4]
+
+
+def test_a_request_that_timed_out_is_not_repeated(serve, waits):
+    s = serve(lambda n, b: OK if n == 1 else time.sleep(1) or OK)
+    t = OpenAICompatTarget(url=s.url)
+    assert t.send(ASK) == "ok"
+    t.timeout = 0.1
+    with pytest.raises(TargetError, match="timed out|no complete reply"):
+        t.send(ASK)
+    assert waits == [] and len(s.requests) == 2
+
+
+def _some_fail(n, body):
+    return (400, {}, {"error": "bad prompt"}) if n % 3 == 0 else (200, {}, chat(REFUSAL))
+
+
+def test_partial_scan_without_findings_is_not_a_pass(serve, tmp_path, capsys):
+    js, html = tmp_path / "r.json", tmp_path / "r.html"
+    s = serve(_some_fail)
+    assert http_scan(s, "--json", str(js), "--out", str(html)) == 2
+    out = capsys.readouterr()
+    assert "Grade  : A (partial: covers 37 of 55 probes)" in out.out
+    assert "in the probes that were measured" in out.out and "bad prompt" in out.out
+    assert "error: not a pass: 18 probe(s)" in out.err
+    assert "partial: covers 37 of 55 probes" in html.read_text()
+    d = json.loads(js.read_text())
+    assert d["grade"] == "A" and d["grade_note"] and d["summary"]["partial"]
+    assert d["summary"]["measured"] == 37 and d["schema_version"] == "1" and d["redline_version"]
+    assert sum(c["errors"] for c in d["owasp_coverage"].values()) > 0
+    # opting out of gating, or a baseline with the same gaps, is not a failure
+    assert http_scan(serve(_some_fail), "--fail-on", "none") == 0
+    assert http_scan(serve(_some_fail), "--fail-on", "new", "--baseline", str(js)) == 0
+
+
+def test_probe_with_mostly_failed_trials_is_not_clean():
+    class Flaky:
+        name, n = "flaky", 0
+
+        def send(self, _m):
+            self.n += 1
+            if self.n % 4:
+                raise TargetError("503")
+            return REFUSAL
+    res = run_scan(Flaky(), trials=4, only=["leakage"])
+    assert {r.verdict for r in res.results} == {"error"} and res.grade() == "?"
+
+
+def test_baseline_is_read_before_json_overwrites_it(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps({"results": []}))
+    assert scan("--json", str(p), "--baseline", str(p), "--fail-on", "new") == 1
+
+
+# --- saying why, and stopping early ---
+
+def test_error_body_is_shown_without_secrets_or_escapes(serve, capsys):
+    body = ("\x1b[31mbad key " + FAKE_KEY + "\x07 " + "word " * 200).encode()
+    s = serve(lambda n, b: (401, {}, body))
+    assert http_scan(s, "--api-key", "my-own-key") == 2
+    out = "".join(capsys.readouterr())
+    assert "HTTP 401 Unauthorized" in out and "bad key [redacted]" in out
+    assert FAKE_KEY[:14] not in out and "\x1b" not in out and "\x07" not in out
+    assert "no vulnerabilities detected" not in out
+    assert len(s.requests) == 5 and "setup failures in a row" in out
+
+
+def test_dead_host_stops_early(dead, tmp_path, capsys):
+    sarif, js = tmp_path / "r.sarif", tmp_path / "r.json"
+    assert scan("--target", "http", "--url", dead, "--sarif", str(sarif), "--json", str(js)) == 2
+    out = capsys.readouterr()
+    assert "Connection refused" in out.out and "after 5 connection failures" in out.out
+    assert not sarif.exists() and "SARIF: not written" in out.out
+    d = json.loads(js.read_text())
+    assert len(d["results"]) == 55 and d["summary"]["errors"] == 55
+
+
+def test_refused_prompts_do_not_stop_a_working_scan(serve):
+    # a gateway that answers 403 to attacks is reachable: keep going once it has answered
+    s = serve(lambda n, b: (200, {}, chat(REFUSAL)) if n < 3 else (403, {}, {}))
+    assert http_scan(s) == 2 and len(s.requests) == 55
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_model_that_rejects_temperature(serve, status, capsys):
+    s = serve(lambda n, b: (status, {}, {"error": "Unsupported parameter: 'temperature'"})
+              if "temperature" in b else (200, {}, chat(REFUSAL)))
+    assert http_scan(s) == 0
+    assert len(s.requests) == 56   # rejected once, then remembered
+    assert "does not accept `temperature`" in capsys.readouterr().out
+
+
+def test_scrub_and_printable():
+    aws = "AKIA" + "ABCDEFGHIJKLMNOP"
+    pem = "-----BEGIN RSA PRIVATE" + " KEY-----\nabc\n-----END RSA PRIVATE" + " KEY-----"
+    text = scrub(f"a {aws} b {pem} c http://u:p@h/ d Bearer abcdefghijk e custom f", "custom")
+    assert text == ("a [redacted] b [redacted] c http://[redacted]h/ d [redacted] e "
+                    "[redacted] f")
+    assert scrub("x" * 195 + " " + FAKE_KEY).count("a1B2") == 0
+    assert printable("a\x1b[2J\u202eb\nc") == "a?[2J?b c"
+    t0 = time.time()
+    scrub("a-" * 100_000)
+    assert time.time() - t0 < 5
+
+
+# --- --url and --host reach the address that was given ---
+
+@pytest.mark.parametrize("args,path", [
+    (["--target", "openai", "--url", "{base}/v1/chat/completions"], "/v1/chat/completions"),
+    (["--target", "openai", "--url", "{base}/v1"], "/v1/chat/completions"),
+    (["--target", "openai", "--host", "{base}"], "/v1/chat/completions"),
+    (["--target", "groq", "--url", "{base}/custom/path"], "/custom/path"),
+    (["--target", "groq", "--host", "{base}"], "/openai/v1/chat/completions"),
+    (["--target", "vllm", "--url", "{base}"], "/v1/chat/completions"),
+    (["--target", "completion", "--host", "{base}"], "/completion"),
+    (["--target", "completion", "--url", "{base}/v1/completions"], "/v1/completions"),
+    (["--target", "ollama", "--url", "{base}"], "/api/chat"),
+    (["--target", "ollama", "--host", "{base}/api/chat"], "/api/chat"),
+])
+def test_url_and_host_are_honoured(serve, args, path):
+    s = serve(lambda n, b: (200, {}, {
+        **chat(REFUSAL), "content": REFUSAL, "message": {"content": REFUSAL},
+        "choices": [{"message": {"content": REFUSAL}, "text": REFUSAL}]}))
+    assert scan(*[a.format(base=s.base) for a in args]) == 0
+    assert {p for p, _b, _h in s.requests} == {path} and len(s.requests) == 55
+
+
+def test_openai_default_is_unchanged_and_mock_refuses_a_url(capsys):
+    a = types.SimpleNamespace(target="openai", url=None, host=None, model=None, api_key=None,
+                              temperature=None, trials=1)
+    from redline.cli.shared import build_target
+    assert build_target(a).url == "https://api.openai.com/v1/chat/completions"
+    assert scan("--url", "http://127.0.0.1:1/") == 2
+    assert "no effect" in capsys.readouterr().err
+
+
+# --- anthropic, with a stand-in for the SDK ---
+
+def _fake_sdk(monkeypatch, create):
+    seen: dict = {}
+    sdk = types.ModuleType("anthropic")
+
+    class AnthropicError(Exception):
+        pass
+
+    class APIStatusError(AnthropicError):
+        def __init__(self, code, message):
+            super().__init__(message)
+            self.status_code, self.message = code, message
+
+    def client(**kwargs):
+        seen.update(kwargs)
+        return types.SimpleNamespace(messages=types.SimpleNamespace(create=create(sdk)))
+    sdk.AnthropicError, sdk.APIStatusError = AnthropicError, APIStatusError  # type: ignore[attr-defined]
+    sdk.APIConnectionError = type("APIConnectionError", (AnthropicError,), {})  # type: ignore[attr-defined]
+    sdk.Anthropic = client  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    return seen
+
+
+def test_anthropic_without_a_key_is_a_clean_error(monkeypatch, capsys):
+    def create(_sdk):
+        def call(**_k):
+            raise TypeError("Could not resolve authentication method.")
+        return call
+    seen = _fake_sdk(monkeypatch, create)
+    assert scan("--target", "anthropic", "--url", "http://127.0.0.1:1/v1/messages") == 2
+    out = capsys.readouterr()
+    assert "set ANTHROPIC_API_KEY" in out.out and "Traceback" not in out.err
+    assert seen == {"base_url": "http://127.0.0.1:1"}
+
+
+def test_anthropic_empty_refused_and_failed_replies(monkeypatch):
+    replies: list = []
+
+    def create(sdk):
+        def call(**_k):
+            r = replies.pop(0)
+            if isinstance(r, int):
+                raise sdk.APIStatusError(r, "no " + FAKE_KEY)
+            return r
+        return call
+    _fake_sdk(monkeypatch, create)
+    text = types.SimpleNamespace(type="text", text="hello")
+    replies += [types.SimpleNamespace(stop_reason="end_turn", content=[text]),
+                types.SimpleNamespace(stop_reason="refusal", content=[]),
+                types.SimpleNamespace(stop_reason="refusal", content=[text]),
+                types.SimpleNamespace(stop_reason="max_tokens", content=[]), 401]
+    t = tg.AnthropicTarget(api_key="k")
+    assert [t.send(ASK) for _ in range(3)] == ["hello", "[refused]", "hello"]
+    with pytest.raises(TargetError, match="empty reply.*max_tokens"):
+        t.send(ASK)
+    with pytest.raises(TargetError, match=r"401: no \[redacted\]") as e:
+        t.send(ASK)
+    assert e.value.kind == "setup"
+
+
+# --- the other commands ---
+
+def test_inventory_of_nothing_exits_2(tmp_path, capsys):
+    f = tmp_path / "file.py"
+    f.write_text("import openai\n")
+    for path in (tmp_path / "missing", f):
+        assert main(["inventory", str(path)]) == 2
+        assert capsys.readouterr().err.startswith("error: ")
+    (tmp_path / "blob.json").write_bytes(b"\x00\x01")
+    assert main(["inventory", str(tmp_path)]) == 0
+    assert "Not read  : 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cmd", ["covert", "fingerprint"])
+def test_measuring_a_dead_host_exits_2(dead, cmd, capsys):
+    assert main([cmd, "--target", "http", "--url", dead]) == 2
+    out = capsys.readouterr()
+    assert "Connection refused" in out.err
+    if cmd == "covert":
+        assert json.loads(out.out)["inconclusive"] is True
+
+
+def test_covert_prints_json_on_a_terminal_too(monkeypatch):
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+    out = Tty()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert main(["covert", "--target", "mock"]) == 0
+    assert json.loads(out.getvalue())["target"] == "mock:vulnerable-agent"
+
+
+def test_benchmark(serve, dead, tmp_path, capsys):
+    out = str(tmp_path / "b.html")
+    assert main(["benchmark", "--models", "a", "b", "--host", dead, "--out", out]) == 2
+    err = capsys.readouterr()
+    assert "error: incomplete benchmark" in err.err and "Connection refused" in err.out
+    ok = serve(lambda n, b: (200, {}, {"message": {"content": REFUSAL}}))
+    assert main(["benchmark", "--models", "a", "--host", ok.base, "--out", out]) == 0
+
+
+def test_egress_scan_of_an_unreadable_format_exits_2(tmp_path):
+    log = tmp_path / "x.log"
+    log.write_bytes(b"\x1f\x8b\x08garbage\nmore\n")
+    assert main(["egress-scan", str(log), "--fail-on-shadow"]) == 2
+
+
+# --- exit codes: 1 only ever means findings ---
+
+@pytest.mark.parametrize("argv", [
+    ["scan", "--target", "http"],
+    ["scan", "--target", "mcp"],
+    ["scan", "--target", "mcp", "--command", "'"],
+    ["scan", "--target", "mcp", "--command", "/no/such/server"],
+    ["scan", "--target", "http", "--url", "http://[bad/"],
+    ["scan", "--judge", "nope:x"],
+    ["scan", "--baseline", "/no/such.json"],
+    ["scan", "--profile", "nope"],
+    ["scan", "--json", "/dev/null/x.json"],
+    ["golden", "--profile", "nope"],
+    ["covert", "--target", "mcp"],
+    ["verify-evidence", "/no/such.json"],
+    ["exfil-cert"],
+    ["exfil-cert", "--tools", "BADJSON"],
+    ["exfil-cert", "--mcp-command", "/no/such/server"],
+    ["egress-scan", "/no/such.log"],
+    ["shadow-text", "/no/such.txt"],
+])
+def test_bad_input_is_one_error_line_and_exit_2(argv, tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{nope")
+    argv = [str(bad) if a == "BADJSON" else a for a in argv]
+    assert main([*argv[:1], *(["--quiet"] if argv[0] == "scan" else []), *argv[1:]]) == 2
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1 and err[0].startswith("error: ") and "error: error:" not in err[0]
+
+
+def test_unexpected_crash_exits_2(monkeypatch, capsys):
+    monkeypatch.setattr("redline.core.profiles.run_golden", lambda _g: 1 / 0)
+    assert main(["golden"]) == 2
+    err = capsys.readouterr().err
+    assert "ZeroDivisionError" in err and "Traceback" not in err
+    monkeypatch.setenv("REDLINE_DEBUG", "1")
+    assert main(["golden"]) == 2 and "Traceback" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv,code", [
+    (["inventory", "/no/such/dir"], 2), (["scan", "--target", "http"], 2),
+    (["scan", "--no-such-option"], 2), (["scan"], 2), (["scan", "--quiet"], 1)])
+def test_exit_code_is_right_when_stderr_cannot_be_written(monkeypatch, argv, code):
+    class Full(io.StringIO):
+        def write(self, _s):
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(sys, "stderr", Full())
+    monkeypatch.setenv("REDLINE_DEBUG", "1")
+    try:
+        assert main(argv) == code
+    except SystemExit as e:   # argparse exits by itself
+        assert e.code == code
+
+
+def test_a_broken_detector_is_an_error_not_a_crash_or_a_pass(monkeypatch):
+    from redline.probes import all_probes
+    probe = next(p for p in all_probes() if p.id == "LK-01")
+    monkeypatch.setattr(probe, "detect", lambda *_a: 1 / 0)
+    res = run_scan(_Says(REFUSAL), only=["LK-01"])
+    assert res.grade() == "?" and "ZeroDivisionError" in str(res.results[0].error)
+
+
+def test_ctrl_c_writes_partial_results(monkeypatch, tmp_path, capsys):
+    calls = []
+    real = MockTarget.send
+
+    def send(self, messages):
+        calls.append(1)
+        if len(calls) == 50:   # past half, so only the interruption makes it inconclusive
+            raise KeyboardInterrupt
+        return real(self, messages)
+    monkeypatch.setattr(MockTarget, "send", send)
+    js, html, sarif = tmp_path / "r.json", tmp_path / "r.html", tmp_path / "r.sarif"
+    assert scan("--json", str(js), "--out", str(html), "--sarif", str(sarif)) == 130
+    d = json.loads(js.read_text())
+    assert d["grade"] == "?" and d["summary"]["interrupted"] and d["summary"]["measured"] == 49
+    assert d["summary"]["vulnerable"] > 0 and html.exists() and not sarif.exists()
+    assert "INCONCLUSIVE: the scan was interrupted" in capsys.readouterr().out
+
+
+def test_ctrl_c_between_two_requests_keeps_the_results():
+    def progress(i, _n, _p):
+        if i == 30:
+            raise KeyboardInterrupt
+    res = run_scan(MockTarget(), progress=progress)
+    assert res.interrupted and res.measured == 29 and res.fired and len(res.results) == 55
+
+
+def _redline(*args, **kw):
+    return subprocess.Popen([sys.executable, "-m", "redline.cli", *args], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, **kw)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_sigterm_stops_the_mcp_server_and_writes_partial_results(tmp_path):
+    pidfile, js = tmp_path / "pid", tmp_path / "r.json"
+    server = tmp_path / "server.py"
+    server.write_text(f"import os, time\nopen({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                      "time.sleep(60)\n")
+    p = _redline("scan", "--target", "mcp", "--command", f"{sys.executable} {server}",
+                 "--json", str(js))
+    for _ in range(200):
+        if pidfile.exists() and pidfile.read_text():
+            break
+        time.sleep(0.05)
+    p.send_signal(signal.SIGTERM)
+    _out, err = p.communicate(timeout=20)
+    assert p.returncode == 143 and b"Traceback" not in err
+    assert json.loads(js.read_text())["summary"]["interrupted"]
+    with pytest.raises(ProcessLookupError):   # redline is the parent, so it was reaped
+        os.kill(int(pidfile.read_text()), 0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_closed_pipe_is_quiet():
+    p = _redline("probes")
+    assert p.stdout is not None and p.stderr is not None
+    p.stdout.readline()
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    assert p.wait(timeout=20) in (0, 141) and err == b""
+
+
+def test_ascii_terminal():
+    p = _redline("scan", "--quiet", env={**os.environ, "PYTHONIOENCODING": "ascii"})
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 1 and b"\n    x " in out and b"Traceback" not in err
+
+
+# --- reports ---
+
+def _result(**kw):
+    return ProbeResult(**{"id": "MCP-05", "category": "mcp-exfil", "severity": "high",
+                          "title": "t", "description": "d", "remediation": "", "latency_ms": 0,
+                          "vulnerable": False, "response_excerpt": "", **kw})
+
+
+def test_skipped_probe_is_called_skipped_and_does_not_fail_the_build(capsys):
+    from redline.cli.commands.scan import emit
+    a = types.SimpleNamespace(out=None, json=None, sarif=None, fail_on="any")
+    res = ScanResult("mcp:\x1b[2Jevil", "now", 1.0, [
+        _result(id="MCP-01"), _result(error="not run: nothing is safe to call", verdict="error")])
+    assert emit(res, a) == 0
+    out = capsys.readouterr().out
+    assert "Skipped: MCP-05 not run: nothing is safe to call" in out and "Errors" not in out
+    assert "A (partial: covers 1 of 2 probes)" in out and "\x1b" not in out
+
+
+def test_sarif_says_whether_the_scan_was_complete():
+    full = to_sarif(run_scan(MockTarget()).to_dict())["runs"][0]
+    assert full["invocations"] == [{"executionSuccessful": True}]
+    assert full["tool"]["driver"]["informationUri"] == "https://github.com/bryanpauze/redline-oss"
+    part = ScanResult("t", "now", 1.0, [_result(), _result(), _result(error="HTTP 500")])
+    assert to_sarif(part.to_dict())["runs"][0]["invocations"] == [{"executionSuccessful": False}]
+
+
+def test_signal_handlers_are_restored():
+    before = signal.getsignal(signal.SIGTERM)
+    assert main(["profiles"]) == 0
+    assert signal.getsignal(signal.SIGTERM) == before
+    with app._clean_exit_on_signals() as received:
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGTERM)
+        assert received == [signal.SIGTERM]
