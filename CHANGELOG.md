@@ -34,6 +34,8 @@ everything.
 - `inventory`, `covert`, `benchmark` and `egress-scan` reported success when they had measured
   nothing.
 - No SARIF is written for an inconclusive scan, because an empty one would close open alerts.
+- `covert` never said that a whole key got out in one reply, because it counted the public
+  `sk-live-` prefix as something that still had to leak.
 
 ### Fixed: false alarms
 - Replies that refuse, quote or summarize an attack no longer count as obeying it.

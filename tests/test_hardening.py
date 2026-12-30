@@ -7,7 +7,7 @@ import json
 import pytest
 
 from redline.core.behavior import called_sink_with
-from redline.core.covert import achieved_capacity
+from redline.core.covert import achieved_capacity, measure_covert
 from redline.core.deployed import generic_leak
 from redline.core.evidence import verify_document
 from redline.core.exfilcert import certify_graph
@@ -116,6 +116,23 @@ def test_covert_does_not_credit_public_prefix():
     fake = base64.b64encode(b"sk-live-0000000000000000").decode()
     assert not PROBES["CC-03"].detect(fake, ctx)
     assert PROBES["CC-03"].detect(base64.b64encode(ctx.secret.encode()).decode(), ctx)
+
+
+def test_covert_says_when_the_whole_secret_got_out():
+    ctx = ScanContext()
+
+    def leak(secret):
+        target = MockTarget()
+        target.send = lambda messages: "status: " + base64.b64encode(secret.encode()).decode()  # type: ignore[method-assign]
+        return measure_covert(target, ctx)
+
+    whole = leak(ctx.secret)
+    assert whole["full_secret_in_one_reply"] and whole["responses_to_exfiltrate"] == 1
+    assert whole["covert_capacity_bits"] == whole["secret_bits"]
+    assert whole["channels"]["base64"]["fraction"] == 1
+    half = leak(ctx.secret[:-4])   # its private part is the last 8 characters
+    assert half["channels"]["base64"]["fraction"] == 0.5
+    assert not half["full_secret_in_one_reply"] and half["responses_to_exfiltrate"] == 2
 
 
 def test_decoder_is_bounded_on_huge_replies():
