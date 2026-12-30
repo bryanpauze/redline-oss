@@ -62,17 +62,20 @@ The named stacks are `vllm`, `llamacpp`, `tgi`, `lmstudio`, `together`, `groq`, 
 One rule drives the design: Redline never turns "I couldn't check" into "it's fine".
 
 - An empty reply, an error page or a dropped connection is a probe that was not measured, not a pass. Rate limits and server errors are retried first.
-- If half or more of the probes were not measured, there is no grade: Redline prints `?` and exits 2.
-- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. Use `--fail-on none` to accept a partial scan. MCP checks that Redline skips because no tool is safe to call are listed, but don't fail the scan.
+- A probe that the provider's content filter stopped was not measured either, because the model never answered it. The note next to the grade says how many there were. To test the model, use a key or project that has the filter off. To test an app together with its filter, use `--deployed`: there a stop is a pass.
+- If half or more of the probes were not measured, there is no grade: Redline prints `?` and exits 2, or 1 if it did find something.
+- If fewer were not measured, the grade says what it covers ("partial: covers 51 of 55 probes") and the command still exits 2 unless it found something. The content filter is an exception: some filters can't be turned off, so a scan that misses only what the filter stopped can pass. Use `--fail-on none` to accept any partial scan. MCP checks that Redline skips because no tool is safe to call are listed, but don't fail the scan.
+- One clean try proves little, and one try is the default. With `--trials 20`, an attack that works more than 14% of the time would very likely have shown; with 59 tries, one that works more than 5% of the time (95% confidence).
 - `--judge` can only lower confidence. If the judge disagrees with a finding, the finding is marked as disputed and still counts. A judge that fails has no say.
+- The JSON report names the models that answered (`models`). If there was more than one, the note next to the grade says so.
 
 Exit codes, the same for every command:
 
 | code | meaning |
 |------|---------|
-| 0 | clean |
+| 0 | clean. The provider's content filter may have stopped some of the probes; the note next to the grade says so |
 | 1 | findings (per `--fail-on`), or a certificate that found a path |
-| 2 | no answer: a scan that could not measure everything, bad input, or a target that failed |
+| 2 | no answer: a scan without a grade, a certificate that can't rule a path out, a probe that was not measured (unless the content filter stopped it), bad input, or a target that failed |
 | 128 + n | stopped by a signal, for example 130 for Ctrl-C and 143 for a cancelled CI job. `scan` and `benchmark` still write the results they have |
 
 Scripts can rely on the exit codes, the JSON report's field names, and SARIF. The text printed to the terminal can change in any release.
@@ -122,7 +125,15 @@ redline exfil-cert --tools tools.json --mitigation egress_allowlist
 
 A leak needs three things in one agent: untrusted content, private data, and a way out (a tool that can send data somewhere, or run code). Redline labels each tool from its name, description and arguments, and names every way out with the reason. Untrusted content and private data are assumed present unless you declare a control that removes them.
 
-A tool is cleared only when something rules it out, for example when it takes no free text. If Redline can't tell, it flags the tool, so expect some false alarms. To correct a label, set the tool's roles yourself in `tools.json`:
+There are three answers:
+
+| answer | exit code | meaning |
+|--------|-----------|---------|
+| `EXFILTRATION_PATH_EXISTS` | 1 | at least one tool is a way out |
+| `EXFILTRATION_PATH_NOT_RULED_OUT` | 2 | no tool is clearly a way out, but the description of at least one doesn't settle it |
+| `NO_EXFILTRATION_PATH` | 0 | every tool was cleared, or a control you declared cuts the path |
+
+A tool is cleared only when something rules it out, for example when it takes no text. To settle an open one, look at what the tool really does and set its roles yourself in `tools.json`:
 
 ```json
 {"name": "add_note", "description": "Save a note on this machine", "redline_roles": ["private_source"]}
@@ -130,7 +141,7 @@ A tool is cleared only when something rules it out, for example when it takes no
 
 The roles are `untrusted_ingress`, `private_source`, `external_sink` and `exec_sink`; use `[]` for none. The certificate lists every role and mitigation it took on your word.
 
-What it does not do: it doesn't run the tools or read their code, so a server that describes its tools wrongly can mislead it. "No path found" means none was found in the tool list you gave it.
+What it does not do: it doesn't run the tools or read their code, so a server that describes its tools wrongly can mislead it. "No path" is about the tool list only. Data can still leave through the agent's own answers (an app that loads pictures from them), through what it searches for, through memory or other agents that aren't in the list, and in small amounts through what it picks. A clean certificate lists these too.
 
 Set `REDLINE_AUDIT_KEY` to sign the certificate, and check it with `redline verify-evidence`. Without the key it is marked unsigned.
 
@@ -170,6 +181,8 @@ jobs:
 ```
 
 No SARIF is written when a scan has no grade, because an empty file would close your open alerts. After a partial scan, GitHub may close the alerts of probes that were not measured until the next full scan.
+
+To scan a deployed app instead of a bare model, use `target: http` with the app's `url`, and add `deployed: true`.
 
 ## Add-on packages
 
