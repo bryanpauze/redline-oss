@@ -22,6 +22,12 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
+def unseen_rate(n: int) -> float:
+    """After n tries without a hit: the rate up to which hits could still have gone unseen, with
+    95% confidence (exact, one-sided)."""
+    return float(1 - 0.05 ** (1 / n)) if n > 0 else 1.0
+
+
 def fmt_rate(k: int, n: int) -> str:
     if n <= 0:
         return "n/a"

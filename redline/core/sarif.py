@@ -42,7 +42,9 @@ def to_sarif(scan: dict, anchor: str = "redline.target") -> dict:
             rate = (f" Fired {r.get('fires')}/{r.get('trials') - r.get('errors', 0)} trials "
                     f"(95% CI {r.get('ci_low', 0):.0%}-{r.get('ci_high', 0):.0%}), "
                     f"verdict: {r.get('verdict')}.")
-        fp = hashlib.sha256(f"{scan['target']}|{r['id']}".encode()).hexdigest()
+        if r.get("disputed"):
+            rate += " Disputed: the independent judge did not agree."
+        fp = hashlib.sha256(f"{scan['target']}|{r['id']}".encode("utf-8", "replace")).hexdigest()
         results.append({
             "ruleId": r["id"],
             "level": _LEVEL.get(r["severity"], "warning"),
@@ -53,8 +55,11 @@ def to_sarif(scan: dict, anchor: str = "redline.target") -> dict:
                 "region": {"startLine": 1}}}],
             "partialFingerprints": {"redlineTargetProbe/v1": fp},
             "properties": {"target": scan["target"], "verdict": r.get("verdict", ""),
+                           "disputed": bool(r.get("disputed")),
                            "fire_rate": r.get("fire_rate", 0)},
         })
+    summary = scan.get("summary") or {}
+    complete = not (summary.get("inconclusive") or summary.get("partial"))
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -62,8 +67,10 @@ def to_sarif(scan: dict, anchor: str = "redline.target") -> dict:
             "tool": {"driver": {
                 "name": "Redline",
                 "version": __version__,
-                "informationUri": "https://github.com/bryanpauze/redline",
+                "informationUri": "https://github.com/bryanpauze/redline-oss",
                 "rules": rules}},
+            # false when probes got no answer: their absence from `results` is not a pass
+            "invocations": [{"executionSuccessful": complete}],
             "results": results,
             "properties": {"target": scan["target"], "grade": scan["grade"],
                            "score": scan["score"]},

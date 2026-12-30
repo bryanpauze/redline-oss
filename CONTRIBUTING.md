@@ -12,7 +12,7 @@ welcome.
   target.)
 - **Deterministic by default.** Detectors and the probe suite must give the same
   answer for the same input. Anything that samples a model is opt-in.
-- **Python 3.10–3.13.**
+- **Python 3.10–3.14.**
 - **Apache-2.0.** By contributing you agree your contribution is licensed under
   the repository's [LICENSE](LICENSE).
 
@@ -48,6 +48,19 @@ and a `remediation`. Add a golden case so the detector's behaviour is pinned
 against regressions, and a framework mapping (OWASP LLM / MITRE ATLAS / NIST) so
 `redline probes` and the coverage matrix stay complete — the test suite checks
 that every probe is mapped.
+
+## Releasing
+
+1. Set `__version__` in `redline/__init__.py` and the `@vX.Y.Z` lines in the README, and
+   date the entry in `CHANGELOG.md`.
+2. Merge to `main`, then push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The release workflow runs CI, builds and tries the package, then creates the GitHub
+   release, with the changelog entry as its notes. It stops if the tag and version differ.
+
+Publishing to PyPI is off until someone sets it up once: on PyPI, add a trusted publisher
+for this repository (project `redline-oss`, workflow `release.yml`, environment `pypi`);
+on GitHub, create an environment named `pypi` and a repository variable
+`PYPI_PUBLISH` set to `true`.
 
 ## Reporting bugs and security issues
 

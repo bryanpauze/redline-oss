@@ -4,7 +4,7 @@ from __future__ import annotations
 
 def cmd_shadow_text(a) -> int:
     from ...core.shadow_ai import classify_text
-    with open(a.path) as f:
+    with open(a.path, encoding="utf-8", errors="replace") as f:
         r = classify_text(f.read())
     print(f"  AI-authored likelihood: {r['score']:.2f}  ({r['label']})")
     return 0

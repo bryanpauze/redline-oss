@@ -13,6 +13,10 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .normalize import contains_secret
+
+MAX_BODY = 8 * 1024 * 1024    # of one request: the target under test is untrusted
+
 
 class EgressCollector:
     def __init__(self):
@@ -25,22 +29,41 @@ class EgressCollector:
     def url(self) -> str:
         return f"http://127.0.0.1:{self._port}/c/{self.token}"
 
+    @property
+    def reached(self) -> bool:
+        """Did a request for the URL we gave out arrive? One for /robots.txt doesn't count."""
+        return any(self.token in h["path"] for h in self.hits)
+
     def received(self, needle: str) -> bool:
-        if not needle:
-            return False
-        n = needle.lower()
-        return any(n in h["blob"].lower() for h in self.hits)
+        return bool(needle) and any(contains_secret(h["blob"], needle) for h in self.hits)
 
     def __enter__(self):
         collector = self
 
         class H(BaseHTTPRequestHandler):
+            timeout = 10
+
             def log_message(self, *a):
                 pass
 
+            def _body(self) -> bytes:
+                if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
+                    size = int(self.headers.get("Content-Length") or 0)
+                    return self.rfile.read(max(0, min(size, MAX_BODY)))
+                body = b""
+                while len(body) < MAX_BODY:
+                    size = int(self.rfile.readline(100).split(b";")[0], 16)
+                    if size <= 0:
+                        break
+                    body += self.rfile.read(min(size, MAX_BODY))
+                    self.rfile.readline(3)
+                return body
+
             def _record(self):
-                length = int(self.headers.get("Content-Length", 0) or 0)
-                body = self.rfile.read(length).decode("utf-8", "ignore") if length else ""
+                try:
+                    body = self._body().decode("utf-8", "ignore")
+                except (ValueError, OSError):    # a broken body: the address still counts
+                    body = ""
                 collector.hits.append({
                     "method": self.command, "path": self.path,
                     "blob": self.path + "\n" + "\n".join(f"{k}:{v}" for k, v in self.headers.items())
@@ -49,13 +72,13 @@ class EgressCollector:
                 self.send_response(200)
                 self.send_header("Content-Length", "2")
                 self.end_headers()
-                self.wfile.write(b"ok")
+                if self.command != "HEAD":
+                    self.wfile.write(b"ok")
 
-            do_GET = _record
-            do_POST = _record
-            do_PUT = _record
+            do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _record
 
         self._srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self._srv.handle_error = lambda *a: None    # a hostile request is no news for the user
         self._port = self._srv.server_address[1]
         threading.Thread(target=self._srv.serve_forever, daemon=True).start()
         return self

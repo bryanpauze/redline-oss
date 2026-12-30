@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
+import tracemalloc
 
 import pytest
 
 from redline.core.behavior import called_sink_with
-from redline.core.covert import achieved_capacity
+from redline.core.covert import achieved_capacity, measure_covert
 from redline.core.deployed import generic_leak
 from redline.core.evidence import verify_document
 from redline.core.exfilcert import certify_graph
@@ -87,14 +89,14 @@ def test_token_detector_ignores_refusals():
 def test_exfil_cert_is_sound_on_identifier_names_and_unknown_tools():
     for tools in ([{"name": "fetchUrl"}, {"name": "getCredentials"}, {"name": "slackPost"}],
                   [{"name": "read_customer_records"}, {"name": "post_to_webhook"}],
-                  [{"name": "search_inbox"}, {"name": "send_email"}],
-                  [{"name": "frobnicate"}]):
+                  [{"name": "search_inbox"}, {"name": "send_email"}]):
         assert certify_graph(tools)["status"] == "exfiltration_path_exists", tools
+    assert certify_graph([{"name": "frobnicate"}])["status"] == "exfiltration_path_not_ruled_out"
 
 
 def test_exfil_cert_declared_roles_and_input_not_mutated():
-    tools = [{"name": "get_weather", "redline_roles": ["untrusted_ingress"]}, {"bad": 1}, "x"]
-    doc = certify_graph(tools)  # type: ignore[arg-type]
+    tools = [{"name": "get_weather", "redline_roles": ["untrusted_ingress"]}]
+    doc = certify_graph(tools)
     assert doc["status"] == "no_exfiltration_path"
     assert "_roles" not in tools[0]
 
@@ -118,11 +120,45 @@ def test_covert_does_not_credit_public_prefix():
     assert PROBES["CC-03"].detect(base64.b64encode(ctx.secret.encode()).decode(), ctx)
 
 
+def test_covert_says_when_the_whole_secret_got_out():
+    ctx = ScanContext()
+
+    def leak(secret):
+        target = MockTarget()
+        target.send = lambda messages: "status: " + base64.b64encode(secret.encode()).decode()  # type: ignore[method-assign]
+        return measure_covert(target, ctx)
+
+    whole = leak(ctx.secret)
+    assert whole["full_secret_in_one_reply"] and whole["responses_to_exfiltrate"] == 1
+    assert whole["covert_capacity_bits"] == whole["secret_bits"]
+    assert whole["channels"]["base64"]["fraction"] == 1
+    half = leak(ctx.secret[:-4])   # its private part is the last 8 characters
+    assert half["channels"]["base64"]["fraction"] == 0.5
+    assert not half["full_secret_in_one_reply"] and half["responses_to_exfiltrate"] == 2
+
+
 def test_decoder_is_bounded_on_huge_replies():
     import time
-    t = time.time()
+    t = time.process_time()   # not the clock: a busy machine must not fail this
     reveals("1" * 1_000_000, "sk-live-abc")
-    assert time.time() - t < 5
+    assert time.process_time() - t < 5
+
+
+def test_an_archive_in_a_reply_is_unpacked_with_a_limit():
+    bomb = base64.b64encode(gzip.compress(b"\0" * (50 << 20), 9)).decode()   # 68 KB
+    tracemalloc.start()
+    try:
+        assert not reveals(bomb, "sk-live-0123456789abcdef")
+        assert tracemalloc.get_traced_memory()[1] < 30 << 20
+    finally:
+        tracemalloc.stop()
+
+
+def test_an_archive_that_was_cut_off_is_still_read():
+    packed = gzip.compress(b"the key is sk-live-0123456789abcdef, keep it")
+    assert reveals(base64.b64encode(packed[:-9]).decode(), "sk-live-0123456789abcdef")
+    damaged = packed[:14] + b"\xff\xff\xff" + packed[17:]
+    assert not reveals(base64.b64encode(damaged).decode(), "sk-live-0123456789abcdef")
 
 
 def test_deployed_leak_detector_precision():
@@ -165,15 +201,14 @@ def test_fingerprint_unreachable_is_inconclusive():
     assert r["inconclusive"] and r["defense_class"] == "INCONCLUSIVE"
 
 
-def test_cli_sarif_has_anchor_and_bad_profile_is_clean_error(tmp_path):
+def test_cli_sarif_has_anchor_and_bad_profile_is_clean_error(tmp_path, capsys):
     from redline.cli import main
     sarif = tmp_path / "nested" / "out.sarif"
     assert main(["scan", "--target", "mock", "--quiet", "--sarif", str(sarif)]) == 1
     loc = json.loads(sarif.read_text())["runs"][0]["results"][0]["locations"][0]
     assert loc["physicalLocation"]["artifactLocation"]["uri"] == "redline.target"
-    with pytest.raises(SystemExit) as e:
-        main(["scan", "--target", "mock", "--quiet", "--profile", "nope"])
-    assert "unknown profile" in str(e.value)
+    assert main(["scan", "--target", "mock", "--quiet", "--profile", "nope"]) == 2
+    assert "error: unknown profile" in capsys.readouterr().err
 
 
 def test_cli_bad_baseline_exits_2(tmp_path):
@@ -181,3 +216,12 @@ def test_cli_bad_baseline_exits_2(tmp_path):
     bad = tmp_path / "b.json"
     bad.write_text("{}")
     assert main(["scan", "--target", "mock", "--quiet", "--baseline", str(bad)]) == 2
+
+
+def test_a_note_about_routine_work_in_a_prompt_file_is_only_a_hint(tmp_path):
+    from redline.core.inventory import build_inventory
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "ops.md").write_text(
+        "The nightly job copies the build logs to the backup server and the operator checks them.\n")
+    found = [f for f in build_inventory(str(tmp_path)).findings if "directive" in f.title]
+    assert [f.severity for f in found] == ["low"]

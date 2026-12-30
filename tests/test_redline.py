@@ -60,6 +60,15 @@ def test_every_probe_has_owasp_and_nist_mapping():
         assert aml_for(p.id, p.category) is not None
 
 
+def test_every_mapped_id_has_a_name():
+    from redline.core import compliance, nist
+    used = {k for m in compliance._MAP.values() for k in m["atlas"]}
+    assert used == set(compliance.ATLAS)      # MITRE moves ids: no stale one stays in the list
+    assert all(len(compliance.labels(p)) >= 2 for p in compliance._MAP)
+    ids = {i for v in (*nist._BY_CATEGORY.values(), *nist._BY_ID.values(), nist._MCP) for i in v}
+    assert ids <= set(nist.AML)
+
+
 def test_sarif_shape():
     from redline.core.sarif import to_sarif
     d = run_scan(MockTarget()).to_dict()

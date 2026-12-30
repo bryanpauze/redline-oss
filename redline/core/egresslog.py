@@ -161,12 +161,13 @@ def analyze_lines(lines) -> dict:
     """Tally AI-provider and MCP hosts seen in the log lines."""
     providers: dict[str, dict] = {}
     mcp: dict[str, dict] = {}
-    total = matched = 0
+    total = matched = hosts = 0
     for line in lines:
         total += 1
         host, path, actor = _extract(line)
         if not host:
             continue
+        hosts += 1
         name, kind = classify_host(host)
         if kind == "other" and not (path and _MCP_HINT.search(path)):
             continue
@@ -186,6 +187,7 @@ def analyze_lines(lines) -> dict:
                 e["actors"].add(actor)
     return {
         "lines_read": total,
+        "hosts_seen": hosts,
         "ai_hits": matched,
         "providers": {n: {"hits": v["hits"], "hosts": sorted(v["hosts"]),
                           "actors": sorted(v["actors"])[:50], "actor_count": len(v["actors"])}

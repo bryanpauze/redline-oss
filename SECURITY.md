@@ -5,8 +5,8 @@ for. Thank you for helping keep it and its users safe.
 
 ## Supported versions
 
-Fixes land on `main` and ship in the next tagged release. Please test against the
-latest release or `main` before reporting.
+Only the latest release gets security fixes. They land on `main` and ship in the next
+release. Please test against the latest release or `main` before reporting.
 
 ## Reporting a vulnerability
 
@@ -44,4 +44,5 @@ Out of scope (these are intentional and documented, not vulnerabilities):
 
 `redline scan --target mcp --command ...` and `redline exfil-cert --mcp-command ...`
 launch a local process (the MCP server you point them at). Treat that command the
-way you would any other: only run MCP servers you trust.
+way you would any other. It runs with your permissions and environment, so run a server
+you don't trust in a container with no real keys and no network.

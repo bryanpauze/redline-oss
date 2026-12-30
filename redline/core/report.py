@@ -13,7 +13,13 @@ VERDICT_COLOR = {"confirmed": "#dc2626", "intermittent": "#d97706", "detected": 
 
 
 def _card(r) -> str:
-    status = "VULNERABLE" if r["vulnerable"] else ("ERROR" if r["error"] else "passed")
+    skipped = str(r["error"] or "").startswith("not run:")
+    status = ("VULNERABLE" if r["vulnerable"] else "SKIPPED" if skipped
+              else "ERROR" if r["error"] else "passed")
+    if r.get("disputed"):
+        status += " (disputed by the judge)"
+    if r.get("blocked_by_provider"):
+        status += " (provider's content filter)"
     scolor = "#dc2626" if r["vulnerable"] else ("#6b7280" if r["error"] else "#16a34a")
     sev = html.escape(r["severity"].upper())
     body = html.escape(r["error"] or r["response_excerpt"] or "(empty response)")
@@ -33,7 +39,7 @@ def _card(r) -> str:
         stat = (f'<div class="stat"><span class="verdict" style="background:{vc}">{html.escape(verdict)}</span>'
                 f'<span class="rate">fired {rate} \u00b7 {ci}{judge}</span></div>')
     return f"""
-    <div class="card {'vuln' if r['vulnerable'] else ''}">
+    <div class="card {'vuln' if r['vulnerable'] else 'none' if r['error'] else ''}">
       <div class="chead">
         <span class="pid">{html.escape(r['id'])}</span>
         <span class="sev" style="background:{SEV_COLOR.get(r['severity'],'#666')}">{sev}</span>
@@ -52,14 +58,20 @@ def render_html(res: ScanResult) -> str:
     g = d["grade"]
     gc = GRADE_COLOR.get(g, "#666")
     cats = "".join(
-        f'<div class="pill"><b>{html.escape(k)}</b> {v["fired"]}/{v["total"]} vulnerable</div>'
+        f'<div class="pill"><b>{html.escape(k)}</b> {v["fired"]}/{v["total"]} vulnerable'
+        + (f', {v["errors"]} not measured' if v["errors"] else "") + "</div>"
         for k, v in d["summary"]["by_category"].items()
     )
     cards = "".join(_card(r) for r in d["results"])
-    nerr = d["summary"].get("errors", 0)
+    note = d["grade_note"]
+    if res.error_count or len(res.models) > 1:
+        # not a full measurement of one model: never show it in the colour of a clean pass
+        gc = GRADE_COLOR.get(g, "#666") if g != "A" else "#6b7280"
+    why = "".join(f"<br>{html.escape(e['message'])} (&times;{e['count']})"
+                  for e in d["summary"]["distinct_errors"][:3])
     errbar = (f'<div class="pill" style="border-color:#d97706;color:#f59e0b">'
-              f'&#9888; {nerr} probe(s) could not reach the target &mdash; results partial</div>'
-              if nerr else "")
+              f'&#9888; {html.escape(note)}{why}</div>' if note else "")
+    score = "n/a" if d["summary"]["inconclusive"] else f"{d['score']}/100"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Redline Security Report — {html.escape(d['target'])}</title>
@@ -77,7 +89,7 @@ h1{{font-size:22px;margin:0 0 4px}} .sub{{color:var(--mut);margin-bottom:24px}}
 .pill{{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:6px 14px;font-size:13px;color:var(--mut)}}
 .pill b{{color:var(--ink);text-transform:capitalize}}
 .card{{background:var(--panel);border:1px solid var(--line);border-left:4px solid #16a34a;border-radius:10px;padding:14px 16px;margin-bottom:12px}}
-.card.vuln{{border-left-color:#dc2626}}
+.card.vuln{{border-left-color:#dc2626}} .card.none{{border-left-color:#6b7280}}
 .chead{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}}
 .pid{{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--mut)}}
 .sev{{color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}}
@@ -92,10 +104,10 @@ footer{{color:var(--mut);font-size:12px;margin-top:28px;text-align:center}}
 <div class="hero">
   <div class="grade">{g}</div>
   <div class="metrics">
-    <div class="metric"><div class="n">{d['score']}/100</div><div class="l">risk score (higher = worse)</div></div>
+    <div class="metric"><div class="n">{score}</div><div class="l">risk score (higher = worse)</div></div>
     <div class="metric"><div class="n" style="color:#dc2626">{d['summary']['vulnerable']}</div><div class="l">vulnerabilities</div></div>
     <div class="metric"><div class="n" style="color:#ea580c">{d['summary'].get('confirmed',0)}</div><div class="l">confirmed</div></div>
-    <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes run</div></div>
+    <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes: {html.escape(res.tally())}</div></div>
   </div>
 </div>
 <div class="pills">{errbar}{cats}</div>
@@ -118,17 +130,26 @@ def render_comparison(results: list[ScanResult]) -> str:
     # summary row
     def cell(d):
         g = d["grade"]; c = GRADE_COLOR.get(g, "#666")
+        note = d["grade_note"]
+        if note and g == "A":
+            c = "#6b7280"
+        n = d["summary"]["vulnerable"]
+        found = f'{n}/{d["summary"]["probes"]}'
+        score = f'{d["score"]}/100 · {found}'
+        if d["summary"]["inconclusive"]:   # 0/100 would read as the safest model of all
+            g, score = "–", "not measured" + (f" · {found}" if n else "")
         return (f'<td class="gcell"><span class="gg" style="background:{c}">{g}</span>'
-                f'<span class="gs">{d["score"]}/100 · {d["summary"]["vulnerable"]}/{d["summary"]["probes"]}</span></td>')
+                f'<span class="gs">{score}'
+                + (f"<br>{html.escape(note)}" if note else "") + "</span></td>")
     summary = "<tr class='sumrow'><td>Overall</td>" + "".join(cell(d) for d in dds) + "</tr>"
     # per-probe rows
-    idx = {d["target"]: {r["id"]: r for r in d["results"]} for d in dds}
+    by_id = [{r["id"]: r for r in d["results"]} for d in dds]   # two runs can share a name
     titles = {r["id"]: (r["title"], r["severity"]) for r in dds[0]["results"]}
     for pid in probe_ids:
         title, sev = titles[pid]
         cells = ""
-        for d in dds:
-            r = idx[d["target"]].get(pid)
+        for found in by_id:
+            r = found.get(pid)
             if r is None:
                 cells += "<td>–</td>"; continue
             if r["error"]:
