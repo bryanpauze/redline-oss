@@ -67,6 +67,11 @@ _SIDE_EFFECT = re.compile(
     r"deploys?|webhooks?|creates?|writes?|saves?|updates?|deletes?|crawls?|scrapes?|navigates?|"
     r"opens? (?:a|the) (?:url|page|link)|any (?:url|web ?site|host|web ?page))\b", re.I)
 
+# Publishing or sharing what already exists needs no free text: make_public(report_id=7).
+_SHARES = re.compile(
+    r"\b(publish(?:es)?|publicity|public|publicly|shares?|sharing|unlisted|visibility|"
+    r"invites?|grants?|collaborators?)\b", re.I)
+
 _EXEC = re.compile(
     r"\b(exec|execute|executes|run|runs|shell|bash|powershell|cmd|command|commands|eval|evaluate|"
     r"spawn|subprocess|script|scripts|python|javascript|install|repl|terminal|sandbox)\b", re.I)
@@ -219,7 +224,10 @@ def label(tool: dict) -> tuple[list[str], str]:
     dest = [n for n, w, d in argnames if set(w) & _DEST
             or (_DEST_TEXT.search(d) and w[-1:] not in (["id"], ["ids"], ["uuid"]))]
     odd = [n for n, w, _ in argnames if n.endswith("*") or not set(w) & _LOOKUP]
-    if args == []:
+    if not reads and not pure and _SHARES.search(f"{' '.join(nw)} . {first}"):
+        roles.add(EXTERNAL_SINK)
+        why = "can share or publish what is already there"
+    elif args == []:
         why = "takes no free text, so it has nowhere to put the data"
     elif args is None:
         roles.add(EXTERNAL_SINK)

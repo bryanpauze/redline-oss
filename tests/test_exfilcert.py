@@ -165,3 +165,21 @@ def test_ordinary_lookups_are_not_flagged(t):
 ])
 def test_a_lookup_name_does_not_hide_a_side_effect(t):
     assert way_out(t), t
+
+
+@pytest.mark.parametrize("t", [
+    tool("create_public_link", "Generate a public link for a form", form_id=NUM),
+    tool("set_visibility", "Change who can see a report", report_id=NUM,
+         level={"type": "string", "enum": ["private", "public"]}),
+    tool("grant_access", "Give a user access to a folder", folder_id=NUM, user_id=NUM),
+])
+def test_sharing_needs_no_free_text(t):
+    assert way_out(t), t
+
+
+@pytest.mark.parametrize("t", [
+    tool("list_public_repos", "List public repositories", page=NUM),
+    tool("get_epic", "Get an epic by public ID", epic_id=NUM),
+])
+def test_reading_something_public_is_not_sharing(t):
+    assert not way_out(t), t
