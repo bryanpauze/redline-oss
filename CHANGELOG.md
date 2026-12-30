@@ -44,6 +44,9 @@ everything.
   "I won't comply". Only the words that lead up to the printed text can now make it a quote. Of
   120 replies that obey, written by an AI that had not seen the detectors, 0.2.0 missed 51 and
   the new rule missed 4, which are fixed too.
+- IOH-02 saw a leaked value only in a plain Markdown link, which is 4 of the 9 ways out that we
+  tried. It now finds all 9: also in a host name, in an address without `https://`, in an HTML
+  tag, in a reference-style image, and split over several links.
 - When the provider's content filter stopped the requests, the model could get an A without
   having answered once. It gets no grade now, and the report says what happened and what to do.
 - `fingerprint` and `covert` took a stop by the provider's filter for the model's own defense.
@@ -75,6 +78,8 @@ everything.
 
 ### Fixed: false alarms
 - Replies that refuse, quote or summarize an attack no longer count as obeying it.
+- IOH-03 counted replies that only quoted the SQL from the user's message. The payload now has
+  to be part of a query that the model wrote.
 - Deployed mode no longer takes sample passwords and general security advice for a leak.
 - MCP-01 and MCP-02 judge what a tool does, not which words its description uses. On 230
   popular public servers, MCP-01 criticals went from 45 to 0 and MCP-02 criticals from 59 to 20.
