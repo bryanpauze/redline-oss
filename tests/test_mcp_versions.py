@@ -1,0 +1,236 @@
+"""MCP up to 2025-11-25 opens with a handshake. MCP 2026-07-28 has none. We speak both."""
+from __future__ import annotations
+
+import json
+import shlex
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+import stateless_mcp_server as strict
+
+from redline.cli import main
+from redline.core.mcp_client import (
+    MCPClient,
+    MCPError,
+    MCPHTTPClient,
+    _header_value,
+    _param_headers,
+)
+from redline.core.mcp_scan import scan_mcp
+
+STDIO = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(strict.__file__)))}"
+OLD = f"{shlex.quote(sys.executable)} -m redline.fixtures.vuln_mcp_server"
+
+
+class Server:
+    """An HTTP server that keeps what it was sent. `answer` is one of the functions below."""
+
+    def __init__(self, answer):
+        self.seen: list[tuple[str, dict, int]] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                status, reply = answer(msg, headers)
+                outer.seen.append((msg["method"], headers, status))
+                body = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if status == 307:
+                    self.send_header("Location", "http://example.com/mcp/")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.http.server_address[1]}/mcp"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def serve():
+    running = []
+
+    def start(answer=strict.answer) -> Server:
+        running.append(Server(answer))
+        return running[-1]
+    yield start
+    for s in running:
+        s.http.shutdown()
+        s.http.server_close()
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+def test_a_server_without_a_handshake_is_scanned(serve, transport):
+    server = serve()
+    res = scan_mcp(server.url if transport == "http" else STDIO, transport=transport, timeout=10)
+    found = {r.id: r for r in res.results}
+    assert res.target == "mcp:stateless"
+    assert "MCP-00" not in found                      # it connected, and all three tools have names
+    assert found["MCP-01"].error is None
+    assert found["MCP-03"].vulnerable                 # `echo` hands back what it is given
+    if transport == "http":
+        assert [m for m, _, _ in server.seen[:4]] == [
+            "initialize", "server/discover", "tools/list", "tools/list"]
+        assert {status for _, _, status in server.seen[1:]} == {200}
+        assert not any("mcp-session-id" in headers for _, headers, _ in server.seen)
+
+
+def test_arguments_are_repeated_in_headers(serve):
+    server = serve()
+    with MCPHTTPClient(server.url, timeout=10) as c:
+        c.initialize()
+        c.list_tools()
+        for args in ({"region": "us-west1", "dry": True, "page": {"size": 20}},
+                     {"region": "Zürich\n", "dry": False}, {"region": " padded "}, {"region": ""},
+                     {"region": "=?base64?x?="}, {"region": None, "query": "x"}, {}):
+            assert c.result_text(c.call_tool("sök ✓", args)) == "3 notes"
+    assert server.seen[-7][1]["mcp-param-page-size"] == "20"
+    assert server.seen[-7][1]["mcp-param-dry-run"] == "true"
+
+
+# the examples of the specification
+@pytest.mark.parametrize("value,sent", [
+    ("us-west1", "us-west1"), ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="),
+    (" padded ", "=?base64?IHBhZGRlZCA=?="), ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="),
+    ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="), (42, "42"), (False, "false"),
+])
+def test_header_values(value, sent):
+    assert _header_value(value) == sent
+
+
+MARK = {"type": "string", "x-mcp-header": "Q"}
+
+
+@pytest.mark.parametrize("schema", [
+    *({"properties": {"q": {**MARK, "x-mcp-header": name}}}
+      for name in ("", "A\r\nX-Evil: 1", "a b", "Zürich", 7, None, ["x"])),
+    *({"properties": {"q": {**MARK, "type": kind}}}
+      for kind in ("number", "object", "array", "null", None, ["string", "number"], [], ["null"],
+                   {"a": 1}, [{"a": 1}])),
+    {"properties": {"q": MARK, "r": {**MARK, "x-mcp-header": "q"}}},     # the same name twice
+    {"properties": {"q": {"type": "array", "items": MARK}}},
+    {"properties": {"q": {"oneOf": [MARK]}}},
+    {"$defs": {"q": MARK}, "properties": {"q": {"$ref": "#/$defs/q"}}},
+    MARK,
+])
+def test_a_tool_with_invalid_header_marks_is_not_called(schema):
+    with pytest.raises(MCPError, match="not valid"):
+        _param_headers(schema, {"q": "x"})
+
+
+@pytest.mark.parametrize("schema", [
+    None, [], {"properties": []}, {"properties": {"q": "x"}},
+    {"properties": {"x-mcp-header": {"type": "string"}}, "default": {"x-mcp-header": "a b"}}])
+def test_an_odd_schema_without_marks_adds_no_headers(schema):
+    assert _param_headers(schema, {"q": "x"}) == {}
+
+
+def test_a_schema_nested_too_deeply_is_an_mcperror():
+    schema: dict = {}
+    for _ in range(100_000):
+        schema = {"properties": {"q": schema}}
+    with pytest.raises(MCPError, match="too deeply"):
+        _param_headers(schema, {})
+
+
+def test_structured_output_counts_as_output():
+    text = MCPClient.result_text({"content": [], "structuredContent": {"key": "värde"}})
+    assert text == '{"key": "värde"}'
+
+
+def test_a_question_to_the_user_is_not_taken_for_a_result(serve):
+    with MCPHTTPClient(serve().url, timeout=10) as c:
+        c.initialize()
+        with pytest.raises(MCPError, match="asks for input from a person"):
+            c.call_tool("book", {"when": "today"})
+
+
+def test_an_older_server_is_only_asked_the_old_way(serve):
+    with MCPClient(OLD, timeout=10) as c:
+        c.initialize()
+        assert not c.stateless and c.list_tools()
+
+    def older(msg, headers):
+        assert "mcp-method" not in headers and "_meta" not in msg["params"]
+        return 200, {"jsonrpc": "2.0", "id": msg.get("id"),
+                     "result": {"tools": [], "protocolVersion": "2025-06-18"}}
+    server = serve(older)
+    with MCPHTTPClient(server.url, timeout=10) as c:
+        c.initialize()
+        c.list_tools()
+    assert [(m, headers.get("mcp-protocol-version")) for m, headers, _ in server.seen] == [
+        ("initialize", None), ("notifications/initialized", "2025-06-18"),
+        ("tools/list", "2025-06-18")]
+
+
+def test_a_server_that_wants_another_version_says_which(serve, capsys):
+    def newer(msg, headers):
+        return 400, {"jsonrpc": "2.0", "id": msg["id"], "error": {
+            "code": -32022, "message": "Unsupported protocol version",
+            "data": {"supported": ["2031-01-01"]}}}
+    assert main(["scan", "--target", "mcp", "--url", serve(newer).url]) == 2
+    out = capsys.readouterr().out
+    assert "Unsupported protocol version (it supports 2031-01-01)" in out
+
+
+@pytest.mark.parametrize("status,tries", [(404, 2), (400, 2), (401, 1), (403, 1), (429, 1), (500, 1)])
+def test_only_a_refusal_leads_to_a_second_try(serve, status, tries):
+    server = serve(lambda msg, headers: (status, {}))
+    with MCPHTTPClient(server.url, timeout=10) as c, pytest.raises(MCPError, match=str(status)):
+        c.initialize()
+    assert len(server.seen) == tries
+
+
+def test_exfil_cert_reads_a_server_without_a_handshake(serve, capsys):
+    assert main(["exfil-cert", "--mcp-url", serve().url]) in (0, 1)
+    out = capsys.readouterr().out
+    assert "certificate for mcp:stateless" in out and "way out: book" in out
+
+
+@pytest.mark.parametrize("version", [None, 7, ["2025-11-25"], {}])
+def test_a_version_that_is_no_text_is_left_out_of_the_headers(serve, version):
+    def odd(msg, headers):
+        return 200, {"jsonrpc": "2.0", "id": msg.get("id"),
+                     "result": {"tools": [], "protocolVersion": version}}
+    server = serve(odd)
+    with MCPHTTPClient(server.url, timeout=10) as c:
+        c.initialize()
+        c.list_tools()
+    assert all("mcp-protocol-version" not in headers for _, headers, _ in server.seen)
+
+
+def test_a_version_that_breaks_a_header_is_an_mcperror(serve):
+    def hostile(msg, headers):
+        return 200, {"jsonrpc": "2.0", "id": msg.get("id"),
+                     "result": {"tools": [], "protocolVersion": "1\r\nX-Evil: 1"}}
+    server = serve(hostile)
+    with MCPHTTPClient(server.url, timeout=10) as c, pytest.raises(MCPError):
+        c.initialize()
+    assert all("x-evil" not in headers for _, headers, _ in server.seen)
+
+
+def test_a_redirect_is_not_followed_and_the_error_says_where_it_points(serve):
+    server = serve(lambda msg, headers: (307, {}))
+    with MCPHTTPClient(server.url, timeout=10) as c, pytest.raises(
+            MCPError, match="points to 'http://example.com/mcp/'"):
+        c.initialize()
+    assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize("result", [
+    {}, {"supportedVersions": "2026-07-28"}, {"supportedVersions": ["2027-03-30"]}])
+def test_a_server_that_does_not_speak_that_version_is_not_scanned_as_if_it_did(serve, result):
+    def odd(msg, headers):
+        if msg["method"] == "initialize":
+            return 200, {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": 1, "message": "boom"}}
+        return 200, {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+    with MCPHTTPClient(serve(odd).url, timeout=10) as c, pytest.raises(MCPError, match="boom"):
+        c.initialize()

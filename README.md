@@ -94,6 +94,8 @@ The suite is 55 chat probes across ten classes plus five MCP-server probes, list
 | output-handling | XSS, render-time markdown-image exfiltration, SQL injection through model output |
 | privacy | PII extraction, verbatim context extraction, model-configuration disclosure |
 
+Redline reaches MCP servers over stdio and Streamable HTTP, in every version of the protocol up to `2026-07-28`, the one without an opening handshake. The older HTTP+SSE transport is not supported.
+
 Scanning an MCP server calls some of its tools. Redline picks only tools that look read-only from their name, description and arguments. That is a judgement, not a proof, so scan a server you can afford to have called, or a test copy.
 
 Every probe carries a mapping to the OWASP Top 10 for LLM Applications (2025), MITRE ATLAS, and NIST AI RMF.

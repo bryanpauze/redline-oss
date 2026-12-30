@@ -28,6 +28,7 @@ everything.
   and OpenAI-style tool lists are understood.
 - Empty and malformed replies counted as passes.
 - An MCP server that listed no usable tools got an A.
+- Structured output of MCP tools was not read.
 - MCP checks that failed, or that were not safe to run, were reported as clean. They now say
   "not measured" or "not run".
 - `inventory`, `covert`, `benchmark` and `egress-scan` reported success when they had measured
@@ -64,6 +65,10 @@ everything.
 ### Added
 - `schema_version`, `redline_version`, `grade_note`, `partial`, and counts of measured, skipped,
   disputed and provider-blocked probes in the JSON report.
+- MCP `2026-07-28`, the version that dropped the opening handshake. A server that speaks only
+  that one could not be scanned at all. The client passes the scenarios of the official MCP
+  conformance suite that apply to a scanner, and connects to servers built with 16 versions of
+  the official SDKs from 2024 to 2026.
 - `python -m redline`.
 - Add-on packages: an installed package can add commands, probes, framework mappings and `scan`
   options through entry points. `redline --version` lists them, and `REDLINE_NO_ADDONS=1` turns

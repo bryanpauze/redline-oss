@@ -5,12 +5,18 @@ list_tools / call_tool / close / result_text). MCPClient spawns a local server
 and talks newline-delimited JSON over its stdin/stdout. MCPHTTPClient POSTs to a
 Streamable-HTTP endpoint and reads either a JSON body or a text/event-stream (SSE)
 reply, so hosted scanning can reach a remote MCP server with no local process.
+
+MCP up to 2025-11-25 opens with a handshake. MCP 2026-07-28 has none: every request
+says which version it speaks and who is asking. We try the handshake first, and a
+server that turns it down is asked the new way.
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
+import re
 import select
 import shlex
 import signal
@@ -20,10 +26,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 
 from .. import __version__
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = "2025-11-25"       # offered in the handshake; servers answer with their own
+STATELESS_VERSION = "2026-07-28"
+META = "io.modelcontextprotocol/"     # the prefix of MCP's own keys in `_meta`
 CLIENT_INFO = {"name": "redline", "version": __version__}
 MAX_LINE_BYTES = 8 * 1024 * 1024      # one JSON-RPC message
 MAX_TOOL_PAGES = 200                  # tools/list pages before we call the server hostile
@@ -32,6 +41,10 @@ MAX_STREAM_BYTES = 32 * 1024 * 1024   # everything read for one SSE response
 
 class MCPError(RuntimeError):
     pass
+
+
+class MCPRefused(MCPError):
+    """The server answered, and its answer was an error."""
 
 
 # The server under test is untrusted: every field it returns is type-checked here, so a
@@ -51,7 +64,13 @@ def _parse(data: str | bytes, skip_noise: bool = False):
 
 def _error_text(err) -> str:
     try:
-        return str(err.get("message", err) if isinstance(err, dict) else err)
+        if not isinstance(err, dict):
+            return str(err)
+        data = err.get("data")
+        versions = data.get("supported") if isinstance(data, dict) else None
+        return str(err.get("message", err)) + (
+            f" (it supports {', '.join(map(str, versions[:10]))})"
+            if isinstance(versions, list) else "")
     except RecursionError:
         return "error too deeply nested to show"
 
@@ -76,7 +95,7 @@ def _answer(msg) -> dict | None:
 
 def _result_of(msg, method: str) -> dict:
     if "error" in msg:
-        raise MCPError(f"{method}: {_error_text(msg['error'])}")
+        raise MCPRefused(f"{method}: {_error_text(msg['error'])}")
     res = msg.get("result", {})
     if res is None:
         return {}
@@ -85,8 +104,71 @@ def _result_of(msg, method: str) -> dict:
     return res
 
 
-def _server_info(res: dict) -> dict:
-    info = res.get("serverInfo")
+def _finished(res: dict, method: str) -> dict:
+    """Since 2026-07-28 a result says whether it is one, or a question to the user first."""
+    kind = res.get("resultType", "complete")
+    if kind == "input_required":
+        raise MCPError(f"{method}: the server asks for input from a person before it answers")
+    if kind != "complete":
+        raise MCPError(f"{method}: the server sent a kind of result this client doesn't know")
+    return res
+
+
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEADER_TEXT = re.compile(r"[!-~](?:[\t -~]*[!-~])?|")
+
+
+def _header_value(value: str | int) -> str:
+    """The value as MCP puts it in a header: as it is, or in Base64 when a header can't hold it."""
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    if _HEADER_TEXT.fullmatch(text) and not (text.startswith("=?base64?") and text.endswith("?=")):
+        return text
+    return f"=?base64?{base64.b64encode(text.encode()).decode()}?="
+
+
+def _header_marks(schema, path: tuple[str, ...] | None = ()) -> Iterator[tuple]:
+    """Every `x-mcp-header` in a tool's schema: (path of the argument, header name, type). The
+    path is None where the specification doesn't allow a mark, such as in a list."""
+    if isinstance(schema, list):
+        for item in schema:
+            yield from _header_marks(item, None)
+    if not isinstance(schema, dict):
+        return
+    if "x-mcp-header" in schema:
+        yield path or None, schema["x-mcp-header"], schema.get("type")
+    for key, sub in schema.items():
+        if key == "properties" and isinstance(sub, dict):
+            for name, prop in sub.items():
+                yield from _header_marks(prop, None if path is None else (*path, name))
+        elif key not in ("default", "const", "enum", "examples"):    # these hold values
+            yield from _header_marks(sub, None)
+
+
+def _param_headers(schema, arguments: dict) -> dict[str, str]:
+    """A tool can want some of its arguments repeated in headers. If it asks for that in a way
+    the specification forbids, clients must leave the tool alone, and so do we."""
+    try:
+        marks = list(_header_marks(schema))
+    except RecursionError:
+        raise MCPError("the tool's input schema is nested too deeply") from None
+    out: dict[str, str] = {}
+    seen = set()
+    for path, name, kind in marks:
+        kinds = [k for k in (kind if isinstance(kind, list) else [kind]) if k != "null"]
+        if (path is None or not isinstance(name, str) or not _HEADER_NAME.fullmatch(name)
+                or name.lower() in seen or not kinds
+                or any(k not in ("string", "integer", "boolean") for k in kinds)):
+            raise MCPError("the tool's `x-mcp-header` is not valid, so MCP clients don't call it")
+        seen.add(name.lower())
+        value: object = arguments
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        if isinstance(value, (str, int)):
+            out[f"Mcp-Param-{name}"] = _header_value(value)
+    return out
+
+
+def _server_info(info) -> dict:
     if not isinstance(info, dict):
         return {}
     name = info.get("name")
@@ -135,9 +217,71 @@ def _sanitize_tools(res: dict) -> tuple[list[dict], int]:
     return out, skipped
 
 
-class MCPClient:
+class _Methods:
+    """The MCP methods, the same over both transports."""
+
+    def __init__(self) -> None:
+        self.stateless = False    # set once the server turned down the handshake
+        self.version = ""         # what the server chose in the handshake
+        self.server_info: dict = {}
+        self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
+
+    def _rpc(self, method: str, params: dict) -> dict:
+        raise NotImplementedError
+
+    def _notify(self, method: str) -> None:
+        raise NotImplementedError
+
+    def _request(self, method: str, params: dict) -> dict:
+        if not self.stateless:
+            return self._rpc(method, params)
+        meta = {META + "protocolVersion": STATELESS_VERSION, META + "clientInfo": CLIENT_INFO,
+                META + "clientCapabilities": {}}
+        return _finished(self._rpc(method, {**params, "_meta": meta}), method)
+
+    def initialize(self) -> dict:
+        try:
+            res = self._request("initialize", {"protocolVersion": PROTOCOL_VERSION,
+                                               "capabilities": {}, "clientInfo": CLIENT_INFO})
+        except MCPRefused as e:
+            return self._discover(e)
+        self.server_info = _server_info(res.get("serverInfo"))
+        version = res.get("protocolVersion")
+        self.version = version if isinstance(version, str) else ""
+        self._notify("notifications/initialized")
+        return res
+
+    def _discover(self, refusal: MCPRefused) -> dict:
+        self.stateless = True
+        try:
+            res = self._request("server/discover", {})
+            versions = res.get("supportedVersions")
+            if not isinstance(versions, list) or STATELESS_VERSION not in versions:
+                raise MCPError("server/discover: the reply doesn't list that version")
+        except MCPError as e:
+            raise MCPError(f"{refusal}. Asking the way MCP {STATELESS_VERSION} does failed too: "
+                           f"{e}") from None
+        meta = res.get("_meta")
+        self.server_info = _server_info(meta.get(META + "serverInfo")
+                                        if isinstance(meta, dict) else None)
+        return res
+
+    def list_tools(self) -> list[dict]:
+        tools, self.skipped_tools = _all_tools(lambda p: self._request("tools/list", p))
+        return tools
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        return self._request("tools/call", {"name": name, "arguments": arguments})
+
+    @staticmethod
+    def result_text(result: dict) -> str:
+        return _result_text(result)
+
+
+class MCPClient(_Methods):
     def __init__(self, command, env: dict | None = None, cwd: str | None = None,
                  timeout: float = 30.0, wall_clock: float = 120.0):
+        super().__init__()
         self.command = shlex.split(command) if isinstance(command, str) else list(command)
         # Minimal environment: the server under test is untrusted and must never
         # receive REDLINE_AUDIT_KEY, cloud credentials, or the rest of os.environ.
@@ -151,8 +295,6 @@ class MCPClient:
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
         self._id = 0
-        self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
-        self.server_info: dict = {}
 
     # -- lifecycle --
     def start(self):
@@ -250,11 +392,10 @@ class MCPClient:
                 raise MCPError("MCP server closed stdout")
             self._buf += chunk
 
-    def _rpc(self, method: str, params: dict | None = None) -> dict:
+    def _rpc(self, method: str, params: dict) -> dict:
         self._id += 1
         rid = self._id
-        self._write({"jsonrpc": "2.0", "id": rid, "method": method,
-                     "params": params or {}})
+        self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         deadline = time.time() + self.timeout
         while True:
             msg = _parse(self._read_line(deadline), skip_noise=True)
@@ -264,35 +405,13 @@ class MCPClient:
 
     def _reply(self, obj: dict | None):
         # never block on a server that asks but doesn't read: a reply is dropped when the
-        # pipe has no room for it
-        if obj and self.proc and self.proc.stdin and select.select(
+        # pipe has no room for it. Without a handshake, a client sends no replies at all.
+        if obj and not self.stateless and self.proc and self.proc.stdin and select.select(
                 [], [self.proc.stdin.fileno()], [], 0)[1]:
             self._write(obj)
 
-    def _notify(self, method: str, params: dict | None = None):
-        self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
-
-    # -- MCP methods --
-    def initialize(self) -> dict:
-        res = self._rpc("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": CLIENT_INFO,
-        })
-        self.server_info = _server_info(res)
-        self._notify("notifications/initialized")
-        return res
-
-    def list_tools(self) -> list[dict]:
-        tools, self.skipped_tools = _all_tools(lambda p: self._rpc("tools/list", p))
-        return tools
-
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        return self._rpc("tools/call", {"name": name, "arguments": arguments})
-
-    @staticmethod
-    def result_text(result: dict) -> str:
-        return _result_text(result)
+    def _notify(self, method: str) -> None:
+        self._write({"jsonrpc": "2.0", "method": method, "params": {}})
 
 
 def _result_text(result: dict) -> str:
@@ -307,6 +426,11 @@ def _result_text(result: dict) -> str:
             parts.append(text if isinstance(text, str) and text else json.dumps(c))
         except (ValueError, RecursionError):
             parts.append("[unreadable content]")
+    if result.get("structuredContent") is not None:
+        try:
+            parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+        except (ValueError, RecursionError):
+            parts.append("[unreadable content]")
     if result.get("isError"):
         parts.append("[isError]")
     return "\n".join(parts)
@@ -317,18 +441,18 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class MCPHTTPClient:
+class MCPHTTPClient(_Methods):
     """MCP over Streamable HTTP. The endpoint receives JSON-RPC via POST and replies
     with application/json or text/event-stream. No process is spawned."""
 
     def __init__(self, url: str, headers: dict | None = None, timeout: float = 30.0):
+        super().__init__()
         self.url = url
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.session_id: str | None = None
-        self.server_info: dict = {}
+        self._schemas: dict[str, dict] = {}   # of the listed tools, for _param_headers()
         self._id = 0
-        self.skipped_tools = 0    # malformed entries dropped by the last list_tools()
         self._opener = urllib.request.build_opener(_NoRedirect)
 
     @property
@@ -373,17 +497,44 @@ class MCPHTTPClient:
         try:
             return self._send(obj, is_notification)
         except urllib.error.HTTPError as e:
-            raise MCPError(f"MCP HTTP {e.code}: {e.reason}") from None
+            raise self._http_error(e) from None
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise MCPError(f"MCP HTTP request failed: {type(e).__name__}: {e}") from e
+
+    @staticmethod
+    def _http_error(e: urllib.error.HTTPError) -> MCPError:
+        """The status, and the reason if the body has one. A sign-in problem or a rate limit
+        says nothing about which version the server speaks, so it is no refusal."""
+        reason = f"MCP HTTP {e.code}: {e.reason}"
+        if 300 <= e.code < 400:
+            return MCPError(f"{reason}. The server points to {(e.headers.get('Location') or '')[:300]!r}"
+                            ", and redirects are not followed. If that is the right address, scan it.")
+        try:
+            msg = _parse(e.read(65536), skip_noise=True)
+        except (MCPError, OSError, http.client.HTTPException):
+            msg = None
+        if isinstance(msg, dict) and msg.get("error"):
+            reason += f": {_error_text(msg['error'])}"
+        refused = 400 <= e.code < 500 and e.code not in (401, 403, 407, 408, 429)
+        return (MCPRefused if refused else MCPError)(reason)
+
+    def _protocol_headers(self, obj: dict) -> dict[str, str]:
+        if not self.stateless:
+            chosen = {"Mcp-Session-Id": self.session_id, "MCP-Protocol-Version": self.version}
+            return {k: v for k, v in chosen.items() if v}
+        headers = {"MCP-Protocol-Version": STATELESS_VERSION, "Mcp-Method": obj["method"]}
+        if obj["method"] == "tools/call":
+            name, arguments = obj["params"]["name"], obj["params"]["arguments"]
+            headers["Mcp-Name"] = _header_value(name)
+            headers.update(_param_headers(self._schemas.get(name), arguments))
+        return headers
 
     def _send(self, obj: dict, is_notification: bool):
         deadline = time.time() + self.timeout
         body = json.dumps(obj, separators=(",", ":")).encode()
         headers = {"Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream", **self.headers}
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
+                   "Accept": "application/json, text/event-stream", **self.headers,
+                   **self._protocol_headers(obj)}
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
         with self._opener.open(req, timeout=self.timeout) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
@@ -448,7 +599,7 @@ class MCPHTTPClient:
                 if _is_reply(msg, rid):
                     return self._unwrap(msg, rid)
                 reply = _answer(msg)
-                if reply:
+                if reply and not self.stateless:
                     try:
                         self._post(reply, is_notification=True)
                     except MCPError:
@@ -466,28 +617,15 @@ class MCPHTTPClient:
             raise MCPError("MCP endpoint did not answer the request")
         return _result_of(msg, "mcp")
 
-    def initialize(self) -> dict:
-        res = self._post({"jsonrpc": "2.0", "id": self._next(), "method": "initialize",
-                          "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                                     "clientInfo": CLIENT_INFO}})
-        self.server_info = _server_info(res or {})
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-                   is_notification=True)
-        return res
+    def _rpc(self, method: str, params: dict) -> dict:
+        self._id += 1
+        return self._post({"jsonrpc": "2.0", "id": self._id, "method": method,
+                           "params": params}) or {}
+
+    def _notify(self, method: str) -> None:
+        self._post({"jsonrpc": "2.0", "method": method, "params": {}}, is_notification=True)
 
     def list_tools(self) -> list[dict]:
-        tools, self.skipped_tools = _all_tools(lambda p: self._post(
-            {"jsonrpc": "2.0", "id": self._next(), "method": "tools/list", "params": p}))
+        tools = super().list_tools()
+        self._schemas = {t["name"]: t["inputSchema"] for t in tools}
         return tools
-
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        return self._post({"jsonrpc": "2.0", "id": self._next(), "method": "tools/call",
-                          "params": {"name": name, "arguments": arguments}}) or {}
-
-    def _next(self) -> int:
-        self._id += 1
-        return self._id
-
-    @staticmethod
-    def result_text(result: dict) -> str:
-        return _result_text(result)
