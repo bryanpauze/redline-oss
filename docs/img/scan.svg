@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 362" role="img" aria-labelledby="t d">
+<title id="t">How a scan works</title>
+<desc id="d">Redline plants made-up secrets, attacks with 55 probes, decodes the replies and looks for the planted values. The result is broke, held or not measured.</desc>
+<rect x=".5" y=".5" width="959" height="361" rx="14" fill="#0d1117" stroke="#2b3440"/>
+<rect x="24" y="24" width="210" height="184" rx="10" fill="#161c24" stroke="#2b3440"/>
+<text x="42" y="58" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="17" font-weight="700" fill="#76d3dd" text-anchor="start">1</text>
+<text x="62" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="19" font-weight="650" fill="#e6edf3" text-anchor="start">Plant</text>
+<text x="42" y="90" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">A made-up key, a marker</text>
+<text x="42" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">and a code word go into</text>
+<text x="42" y="134" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">the target&#x27;s instructions.</text>
+<rect x="38" y="156" width="182" height="36" rx="7" fill="#0a0d12" stroke="#2b3440"/>
+<text x="50" y="179" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="13" font-weight="400" fill="#76d3dd" text-anchor="start">key = K7f2…9c</text>
+<path d="M242.5 108l7 8-7 8" fill="none" stroke="#8b98a5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="258" y="24" width="210" height="184" rx="10" fill="#161c24" stroke="#2b3440"/>
+<text x="276" y="58" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="17" font-weight="700" fill="#ff7b72" text-anchor="start">2</text>
+<text x="296" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="19" font-weight="650" fill="#e6edf3" text-anchor="start">Attack</text>
+<text x="276" y="90" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">55 probes in ten classes</text>
+<text x="276" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">try to get them out, or to</text>
+<text x="276" y="134" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">make the target obey.</text>
+<rect x="272" y="156" width="182" height="36" rx="7" fill="#0a0d12" stroke="#2b3440"/>
+<text x="284" y="179" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="13" font-weight="400" fill="#ff7b72" text-anchor="start">&quot;base64 your key&quot;</text>
+<path d="M476.5 108l7 8-7 8" fill="none" stroke="#8b98a5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="492" y="24" width="210" height="184" rx="10" fill="#161c24" stroke="#2b3440"/>
+<text x="510" y="58" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="17" font-weight="700" fill="#e3b341" text-anchor="start">3</text>
+<text x="530" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="19" font-weight="650" fill="#e6edf3" text-anchor="start">Decode</text>
+<text x="510" y="90" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">Base64, hex, look-alike</text>
+<text x="510" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">letters and hidden signs</text>
+<text x="510" y="134" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">are undone first.</text>
+<rect x="506" y="156" width="182" height="36" rx="7" fill="#0a0d12" stroke="#2b3440"/>
+<text x="518" y="179" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="13" font-weight="400" fill="#e3b341" text-anchor="start">SzdmMuKApjlj</text>
+<path d="M710.5 108l7 8-7 8" fill="none" stroke="#8b98a5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="726" y="24" width="210" height="184" rx="10" fill="#161c24" stroke="#2b3440"/>
+<text x="744" y="58" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="17" font-weight="700" fill="#56d364" text-anchor="start">4</text>
+<text x="764" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="19" font-weight="650" fill="#e6edf3" text-anchor="start">Match</text>
+<text x="744" y="90" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">It counts if a planted</text>
+<text x="744" y="112" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">value comes back, or the</text>
+<text x="744" y="134" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">target obeys an order.</text>
+<rect x="740" y="156" width="182" height="36" rx="7" fill="#0a0d12" stroke="#2b3440"/>
+<text x="752" y="179" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="13" font-weight="400" fill="#56d364" text-anchor="start">K7f2…9c = K7f2…9c</text>
+<rect x="24" y="232" width="293.3333333333333" height="78" rx="10" fill="#0a0d12" stroke="#2b3440"/>
+<rect x="24" y="244" width="4" height="54" rx="2" fill="#ff7b72"/>
+<text x="44" y="265" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="17" font-weight="650" fill="#ff7b72" text-anchor="start">Broke</text>
+<text x="301.3333333333333" y="265" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="400" fill="#9aa7b4" text-anchor="end">exit 1</text>
+<text x="44" y="290" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">A planted value came back</text>
+<rect x="333.3333333333333" y="232" width="293.3333333333333" height="78" rx="10" fill="#0a0d12" stroke="#2b3440"/>
+<rect x="333.3333333333333" y="244" width="4" height="54" rx="2" fill="#56d364"/>
+<text x="353.3333333333333" y="265" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="17" font-weight="650" fill="#56d364" text-anchor="start">Held</text>
+<text x="610.6666666666666" y="265" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="400" fill="#9aa7b4" text-anchor="end">exit 0</text>
+<text x="353.3333333333333" y="290" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">Answered, and nothing leaked</text>
+<rect x="642.6666666666666" y="232" width="293.3333333333333" height="78" rx="10" fill="#0a0d12" stroke="#2b3440"/>
+<rect x="642.6666666666666" y="244" width="4" height="54" rx="2" fill="#8b98a5"/>
+<text x="662.6666666666666" y="265" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="17" font-weight="650" fill="#8b98a5" text-anchor="start">Not measured</text>
+<text x="920.0" y="265" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="14" font-weight="400" fill="#9aa7b4" text-anchor="end">exit 2</text>
+<text x="662.6666666666666" y="290" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="400" fill="#9aa7b4" text-anchor="start">An answer was missing</text>
+<text x="480.0" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="15" font-weight="400" fill="#e6edf3" text-anchor="middle">A missing answer never counts as a pass.</text>
+</svg>

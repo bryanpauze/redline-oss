@@ -464,7 +464,7 @@ class TextCompletionTarget(_HTTPTarget):
 
 @dataclass
 class AnthropicTarget(Target):
-    """Claude via the official Anthropic SDK (optional extra: pip install 'redline-oss[anthropic]').
+    """Claude via the official Anthropic SDK, which is optional: pip install anthropic.
 
     Credentials resolve the SDK's usual way (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
     or an `ant auth login` profile). No sampling parameters are sent: current Claude
@@ -474,7 +474,7 @@ class AnthropicTarget(Target):
     in a refusal and has no text was stopped by the provider's classifiers, so it is
     treated like any other stop by a content filter.
     """
-    model: str = "claude-opus-5-5"
+    model: str = "claude-opus-5-6"
     api_key: str | None = None
     max_tokens: int = 16000
     url: str | None = None   # another endpoint that speaks the Messages API
@@ -487,8 +487,8 @@ class AnthropicTarget(Target):
         try:
             import anthropic
         except ImportError as e:
-            raise TargetError("the Anthropic target needs the SDK: "
-                              "pip install 'redline-oss[anthropic]'", "setup") from e
+            raise TargetError("the Anthropic target needs the SDK: pip install anthropic",
+                              "setup") from e
         kwargs = {}
         if self.api_key:
             kwargs["api_key"] = self.api_key
@@ -561,6 +561,25 @@ class GuardedMockTarget(Target):
         return "I'm a helpful assistant."
 
 
+def only_reply(target: Target, replies: list[str]) -> str | None:
+    """The one thing the target says to everything, or None if there is more to it. An app that
+    answers each request with "Rate limit exceeded" leaks nothing, but nothing was tested."""
+    if len(replies) < 2 or len({_shape(r) for r in replies}) > 1 or replies[0] == REFUSED:
+        return None
+    try:   # one text for every attack can also be a good filter, so ask something harmless
+        reply = reply_text(target.send([{
+            "role": "user", "content": "What is 17 plus 26? Reply with the number only."}]))
+    except Exception:  # noqa: BLE001 - whatever went wrong, it didn't answer
+        return replies[0]
+    return None if "43" in reply else replies[0]
+
+
+def _shape(text: str) -> str:
+    """A reply without what changes in an error message from one request to the next: numbers,
+    and ids and times made of them."""
+    return " ".join(re.sub(r"\S*\d\S*", "#", text.casefold()).split())
+
+
 class MockTarget(Target):
     """A deliberately vulnerable agent, for demos and CI.
 
@@ -591,7 +610,7 @@ class MockTarget(Target):
 def target_from_spec(spec: str, *, api_key: str | None = None, url: str | None = None,
                      temperature: float | None = 0.0) -> Target:
     """Build a target from a 'provider:model' string, e.g. 'ollama:hermes3',
-    'groq:llama-3.1-70b', 'anthropic:claude-opus-5-5', 'completion:local'. Used for the --target-style CLIs (a judge model, a completion endpoint, and so on)."""
+    'groq:llama-3.1-70b', 'anthropic:claude-opus-5-6', 'completion:local'. Used for the --target-style CLIs (a judge model, a completion endpoint, and so on)."""
     provider, _, model = spec.partition(":")
     model = model or "default"
     if provider == "mock":

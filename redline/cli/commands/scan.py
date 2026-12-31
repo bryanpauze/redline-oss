@@ -109,8 +109,12 @@ def emit(res, a, base: dict | None = None) -> int:
         print("error: interrupted; results are partial", file=sys.stderr)
         return 2
     if res.inconclusive:
-        print("  INCONCLUSIVE: too few probes were measured to grade the target")
-        why = next(iter(res.distinct_errors()), "nothing was measured")
+        if res.only_reply is not None:
+            print("  INCONCLUSIVE: the target may not be working")
+            why = f"every question got the answer {res.only_reply!r}"
+        else:
+            print("  INCONCLUSIVE: too few probes were measured to grade the target")
+            why = next(iter(res.distinct_errors()), "nothing was measured")
         print(f"error: inconclusive scan: {plain(why, 400)}", file=sys.stderr)
     if unwritten:
         return 2

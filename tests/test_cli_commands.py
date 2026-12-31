@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 
 from redline.cli import main
@@ -26,6 +27,22 @@ def _run(argv):
     except SystemExit as e:
         code = e.code
     return code, buf.getvalue()
+
+
+def test_the_html_report_starts_with_the_worst_finding():
+    with tempfile.TemporaryDirectory() as d:
+        page = os.path.join(d, "r.html")
+        for tries, confirmed in (("1", False), ("20", True)):
+            code, _ = _run(["scan", "--target", "mock", "--trials", tries, "--out", page, "--quiet"])
+            with open(page, encoding="utf-8") as f:
+                html = f.read()
+            order = re.findall(r'class="sev"[^>]*>(\w+)<.*?class="status"[^>]*>(\w+)', html, re.S)
+            assert code == 1 and len(order) == 55
+            broke = [severity.lower() for severity, verdict in order if verdict == "VULNERABLE"]
+            assert broke == [severity.lower() for severity, _ in order[:len(broke)]]
+            assert broke == sorted(broke, key=["critical", "high", "medium", "low"].index)
+            # one try can't show that something happens again, so there is no count of it
+            assert (">confirmed</div>" in html) is confirmed
 
 
 def test_scan_mock_fires_and_writes_all_report_formats():

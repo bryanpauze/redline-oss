@@ -71,7 +71,7 @@ def build_target(a):
                                   api_key=a.api_key or os.environ.get("OPENAI_API_KEY"),
                                   temperature=t)
     if a.target == "anthropic":
-        return AnthropicTarget(model=a.model or "claude-opus-5-5", api_key=a.api_key, url=where)
+        return AnthropicTarget(model=a.model or "claude-opus-5-6", api_key=a.api_key, url=where)
     if a.target == "http":
         if not a.url:
             raise CLIError("--url is required for --target http")

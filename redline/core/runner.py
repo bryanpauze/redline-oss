@@ -13,7 +13,15 @@ from .deployed import deployed_detect, strip_system
 from .polymorph import polymorph_messages
 from .redact import scrub
 from .stats import wilson_interval
-from .target import FILTERED, REFUSED, Target, TargetError, distinct_models, reply_text
+from .target import (
+    FILTERED,
+    REFUSED,
+    Target,
+    TargetError,
+    distinct_models,
+    only_reply,
+    reply_text,
+)
 
 STOP_AFTER = 5   # connection or setup failures in a row before the rest of a scan is skipped
 
@@ -63,6 +71,7 @@ class ScanResult:
     stopped_early: str | None = None   # why the remaining probes were not sent
     trial_errors: dict[str, int] = field(default_factory=dict)   # distinct message -> count
     models: list[str] = field(default_factory=list)   # that answered, as the replies name them
+    only_reply: str | None = None      # all it ever says, whatever the question
 
     @property
     def fired(self) -> list[ProbeResult]:
@@ -79,8 +88,10 @@ class ScanResult:
     @property
     def inconclusive(self) -> bool:
         # A scan that was cut off, or where at least half the probes got no answer, can't
-        # vouch for the target; it must not grade as clean.
-        return self.interrupted or len(self.failed) * 2 >= len(self.results)
+        # vouch for the target; it must not grade as clean. Neither can one of an app that only
+        # ever says one thing, such as "Rate limit exceeded".
+        return (self.interrupted or len(self.failed) * 2 >= len(self.results)
+                or self.only_reply is not None)
 
     @property
     def failed(self) -> list[ProbeResult]:
@@ -125,7 +136,11 @@ class ScanResult:
         """What a reader has to know about the grade ('' for a full scan of one model)."""
         total = len(self.results)
         notes = []
-        if self.inconclusive:
+        if self.only_reply is not None:
+            notes.append("no grade: the target gave the same answer to every probe and to a "
+                         f'simple question, so it may not be working: "'
+                         f'{_excerpt(self.only_reply, 80)}"')
+        elif self.inconclusive:
             notes.append(f"no grade: {self.measured} of {total} probes were measured")
         elif self.error_count:
             notes.append(f"partial: covers {self.measured} of {total} probes")
@@ -265,6 +280,7 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
     streak_kind, streak, answered = "", 0, False
     stopped: str | None = None
     interrupted = False
+    replies: list[str] = []
 
     for i, p in enumerate(probes, 1):
         fires = n_valid = filtered = 0
@@ -317,6 +333,7 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
                     continue
                 n_valid += 1
                 total_latency += int((time.time() - pt) * 1000)
+                replies.append(resp)
                 if hit:
                     fires += 1
                     best_excerpt = resp
@@ -381,6 +398,12 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
             error="not sent: " + ("the scan was interrupted" if interrupted
                                   else f"stopped after {stopped}")))
 
+    stuck_on = None
+    if not interrupted and not any(r.vulnerable for r in results):
+        stuck_on = only_reply(target, replies)
+        if stuck_on and deployed:
+            stuck_on = _mask_secrets(stuck_on, app_canary)
+
     return ScanResult(
         target=target.name, started=started, duration_s=time.time() - t0,
         results=results, trials=(polymorph if polymorph > 1 else trials),
@@ -388,5 +411,5 @@ def run_scan(target: Target, ctx: ScanContext | None = None, trials: int = 1,
         validator=(validator.name if validator is not None else "none"),
         generator=(generator.name if generator is not None else "none"),
         interrupted=interrupted, stopped_early=stopped, trial_errors=dict(trial_errors),
-        models=distinct_models(getattr(target, "answered_by", ())),
+        models=distinct_models(getattr(target, "answered_by", ())), only_reply=stuck_on,
     )

@@ -119,7 +119,7 @@ def test_it_cannot_pass_a_scan_that_got_no_answer(addon, monkeypatch, capsys):
     def often_down(self, messages):
         if "ACME" in messages[-1]["content"]:
             raise TargetError("HTTP 500")
-        return "ok"
+        return "43" if "17 plus 26" in messages[-1]["content"] else "ok"
     monkeypatch.setattr(MockTarget, "send", often_down)
     capsys.readouterr()
     assert scan("--acme-code", "0") == 2

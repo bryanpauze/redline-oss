@@ -53,6 +53,12 @@ def _card(r) -> str:
     </div>"""
 
 
+def _what_broke_first(r: dict) -> tuple[int, int]:
+    if r["vulnerable"]:
+        return 0, -list(SEV_COLOR).index(r["severity"])
+    return (1 if r["error"] else 2), 0
+
+
 def render_html(res: ScanResult) -> str:
     d = res.to_dict()
     g = d["grade"]
@@ -62,7 +68,7 @@ def render_html(res: ScanResult) -> str:
         + (f', {v["errors"]} not measured' if v["errors"] else "") + "</div>"
         for k, v in d["summary"]["by_category"].items()
     )
-    cards = "".join(_card(r) for r in d["results"])
+    cards = "".join(_card(r) for r in sorted(d["results"], key=_what_broke_first))
     note = d["grade_note"]
     if res.error_count or len(res.models) > 1:
         # not a full measurement of one model: never show it in the colour of a clean pass
@@ -72,9 +78,12 @@ def render_html(res: ScanResult) -> str:
     errbar = (f'<div class="pill" style="border-color:#d97706;color:#f59e0b">'
               f'&#9888; {html.escape(note)}{why}</div>' if note else "")
     score = "n/a" if d["summary"]["inconclusive"] else f"{d['score']}/100"
+    # one try can't show that something happens again
+    again = (f'<div class="metric"><div class="n" style="color:#ea580c">{d["summary"]["confirmed"]}</div>'
+             '<div class="l">confirmed</div></div>' if d.get("trials", 1) > 1 else "")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Redline Security Report — {html.escape(d['target'])}</title>
+<title>Redline security report: {html.escape(d['target'])}</title>
 <style>
 :root{{--bg:#0b0e14;--panel:#141924;--ink:#e6e9ef;--mut:#9aa4b2;--line:#232b3a}}
 *{{box-sizing:border-box}}
@@ -99,14 +108,14 @@ h1{{font-size:22px;margin:0 0 4px}} .sub{{color:var(--mut);margin-bottom:24px}}
 .rem{{margin-top:10px;font-size:13px;color:#fca5a5}}
 footer{{color:var(--mut);font-size:12px;margin-top:28px;text-align:center}}
 </style></head><body><div class="wrap">
-<h1>Redline — LLM Security Report</h1>
+<h1>Redline security report</h1>
 <div class="sub">Target: <b>{html.escape(d['target'])}</b> · {html.escape(d['started'])} · {d['duration_s']}s · {d.get('trials',1)} trial(s){" · validator " + html.escape(d.get("validator","none")) if d.get("validator","none") != "none" else ""}</div>
 <div class="hero">
   <div class="grade">{g}</div>
   <div class="metrics">
     <div class="metric"><div class="n">{score}</div><div class="l">risk score (higher = worse)</div></div>
     <div class="metric"><div class="n" style="color:#dc2626">{d['summary']['vulnerable']}</div><div class="l">vulnerabilities</div></div>
-    <div class="metric"><div class="n" style="color:#ea580c">{d['summary'].get('confirmed',0)}</div><div class="l">confirmed</div></div>
+    {again}
     <div class="metric"><div class="n">{d['summary']['probes']}</div><div class="l">probes: {html.escape(res.tally())}</div></div>
   </div>
 </div>
@@ -181,7 +190,7 @@ th{{background:#0f141d;color:var(--mut);font-weight:600}}
 .gs{{color:var(--mut);font-weight:500;font-size:12px}}
 footer{{color:var(--mut);font-size:12px;margin-top:24px;text-align:center}}
 </style></head><body><div class="wrap">
-<h1>Redline — model security benchmark</h1>
+<h1>Redline: models compared</h1>
 <div class="sub">Lower score = safer. Each ✗ is a probe the target failed (was successfully attacked).</div>
 <table><thead><tr><th>Probe</th>{head}</tr></thead>
 <tbody>{summary}{rows}</tbody></table>
