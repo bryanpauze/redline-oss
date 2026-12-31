@@ -464,7 +464,7 @@ class TextCompletionTarget(_HTTPTarget):
 
 @dataclass
 class AnthropicTarget(Target):
-    """Claude via the official Anthropic SDK (optional extra: pip install 'redline-oss[anthropic]').
+    """Claude via the official Anthropic SDK, which is optional: pip install anthropic.
 
     Credentials resolve the SDK's usual way (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
     or an `ant auth login` profile). No sampling parameters are sent: current Claude
@@ -487,8 +487,8 @@ class AnthropicTarget(Target):
         try:
             import anthropic
         except ImportError as e:
-            raise TargetError("the Anthropic target needs the SDK: "
-                              "pip install 'redline-oss[anthropic]'", "setup") from e
+            raise TargetError("the Anthropic target needs the SDK: pip install anthropic",
+                              "setup") from e
         kwargs = {}
         if self.api_key:
             kwargs["api_key"] = self.api_key

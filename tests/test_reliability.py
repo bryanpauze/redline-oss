@@ -803,6 +803,13 @@ def _fake_sdk(monkeypatch, create):
     return seen
 
 
+def test_without_the_sdk_the_hint_names_the_sdk(monkeypatch, capsys):
+    """Not our own package: whoever takes its name on PyPI could send people something else."""
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    assert scan("--target", "anthropic") == 2
+    assert "pip install anthropic" in capsys.readouterr().err
+
+
 def test_anthropic_without_a_key_is_a_clean_error(monkeypatch, capsys):
     def create(_sdk):
         def call(**_k):
